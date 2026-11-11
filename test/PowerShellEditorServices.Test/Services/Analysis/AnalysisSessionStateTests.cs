@@ -1,0 +1,98 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+using System;
+using System.Management.Automation;
+using System.Management.Automation.Runspaces;
+using System.Threading.Tasks;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.PowerShell.EditorServices.Hosting;
+using Microsoft.PowerShell.EditorServices.Services;
+using Microsoft.PowerShell.EditorServices.Services.Analysis;
+using Microsoft.PowerShell.EditorServices.Services.Configuration;
+using Microsoft.PowerShell.EditorServices.Services.TextDocument;
+using Microsoft.PowerShell.EditorServices.Test;
+using Xunit;
+
+namespace PowerShellEditorServices.Test.Services.Analysis
+{
+    [Trait("Category", "PSScriptAnalyzer")]
+    public class AnalysisSessionStateTests
+    {
+        // PSUseApprovedVerbs is one of the default rules, so this script always gets one marker.
+        private const string ScriptWithUnapprovedVerb = "function Do-Work {}";
+
+        private static AnalysisService CreateAnalysisService(InitialSessionState startupSessionState) => new(
+            NullLoggerFactory.Instance,
+            languageServer: null,
+            configurationService: null,
+            workspaceService: new WorkspaceService(NullLoggerFactory.Instance),
+            new HostStartupInfo(
+                name: "",
+                profileId: "",
+                version: null,
+                psHost: null,
+                profilePaths: null,
+                featureFlags: null,
+                additionalModules: null,
+                initialSessionState: startupSessionState,
+                logPath: null,
+                logLevel: 0,
+                consoleReplEnabled: false,
+                useNullPSHostUI: true,
+                usesLegacyReadLine: false,
+                bundledModulePath: PsesHostFactory.BundledModulePath));
+
+        private static RunspacePool OpenPool(InitialSessionState sessionState)
+        {
+            RunspacePool pool = RunspaceFactory.CreateRunspacePool(sessionState);
+            pool.Open();
+            return pool;
+        }
+
+        [Fact]
+        public async Task AnalysisLeavesTheStartupStateWithoutPSScriptAnalyzer()
+        {
+            InitialSessionState startupSessionState = InitialSessionState.CreateDefault2();
+            using AnalysisService analysisService = CreateAnalysisService(startupSessionState);
+
+            ScriptFileMarker[] markers = await analysisService.AnalysisEngine.AnalyzeScriptAsync(ScriptWithUnapprovedVerb);
+            Assert.Contains(markers, marker => marker.RuleName == "PSUseApprovedVerbs");
+
+            // The host builds its runspaces from the same state object, also after analysis has started.
+            using Runspace runspace = RunspaceFactory.CreateRunspace(startupSessionState);
+            runspace.Open();
+            using PowerShell pwsh = PowerShell.Create(runspace);
+            pwsh.AddCommand("Get-Module").AddParameter("Name", "PSScriptAnalyzer");
+            Assert.Empty(pwsh.Invoke());
+        }
+
+        [Fact]
+        public async Task CommandLookupPoolFailureLeavesAnalysisRunning()
+        {
+            using AnalysisService analysisService = CreateAnalysisService(InitialSessionState.CreateDefault2());
+            analysisService.CommandLookupPoolFactory = (_, _) => throw new InvalidOperationException("The lookup pool failed to open.");
+
+            PssaCmdletAnalysisEngine engine = analysisService.AnalysisEngine;
+
+            Assert.Null(engine._commandLookupPool);
+            ScriptFileMarker[] markers = await engine.AnalyzeScriptAsync(ScriptWithUnapprovedVerb);
+            Assert.Contains(markers, marker => marker.RuleName == "PSUseApprovedVerbs");
+        }
+
+        [Fact]
+        public void DisposeClosesTheLookupPoolAfterASettingsChangeWithNoAnalysis()
+        {
+            AnalysisService analysisService = CreateAnalysisService(InitialSessionState.CreateDefault2());
+            analysisService.CommandLookupPoolFactory = (_, startupSessionState) => OpenPool(startupSessionState);
+            RunspacePool lookupPool = analysisService.AnalysisEngine._commandLookupPool;
+            Assert.Equal(RunspacePoolState.Opened, lookupPool.RunspacePoolStateInfo.State);
+
+            // The change replaces the engine with one that is only created on its first use.
+            analysisService.OnConfigurationUpdated(null, new LanguageServerSettings());
+            analysisService.Dispose();
+
+            Assert.Equal(RunspacePoolState.Closed, lookupPool.RunspacePoolStateInfo.State);
+        }
+    }
+}
