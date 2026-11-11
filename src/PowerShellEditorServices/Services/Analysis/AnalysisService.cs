@@ -7,6 +7,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Management.Automation.Runspaces;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -98,6 +99,12 @@ namespace Microsoft.PowerShell.EditorServices.Services
 
         private readonly string _pssaModulePath;
 
+        private readonly InitialSessionState _startupSessionState;
+
+        // The engine a pending settings change will recreate from. It owns the pools until the new
+        // engine is created, so Dispose must reach it when that never happens.
+        private PssaCmdletAnalysisEngine _engineAwaitingRecreate;
+
         private string _pssaSettingsFilePath;
 
         public AnalysisService(
@@ -114,7 +121,13 @@ namespace Microsoft.PowerShell.EditorServices.Services
             _workspaceService = workspaceService;
             _analysisEngineLazy = new Lazy<PssaCmdletAnalysisEngine>(InstantiateAnalysisEngine);
             _pssaModulePath = Path.Combine(hostInfo.BundledModulePath, "PSScriptAnalyzer");
+            _startupSessionState = hostInfo.InitialSessionState;
         }
+
+        /// <summary>
+        /// Replaces how the engine creates its command lookup pool, for the engines this service creates.
+        /// </summary>
+        internal Func<RunspacePool, InitialSessionState, RunspacePool> CommandLookupPoolFactory { get; set; }
 
         /// <summary>
         /// The analysis engine to use for running script analysis.
@@ -276,6 +289,7 @@ namespace Microsoft.PowerShell.EditorServices.Services
 
             // Clear the open file markers and set the new engine factory
             ClearOpenFileMarkers();
+            _engineAwaitingRecreate = currentAnalysisEngine;
             _analysisEngineLazy = new Lazy<PssaCmdletAnalysisEngine>(() => RecreateAnalysisEngine(currentAnalysisEngine));
         }
 
@@ -296,7 +310,12 @@ namespace Microsoft.PowerShell.EditorServices.Services
                 pssaCmdletEngineBuilder.WithIncludedRules(s_defaultRules);
             }
 
-            return pssaCmdletEngineBuilder.Build(_pssaModulePath);
+            if (CommandLookupPoolFactory is not null)
+            {
+                pssaCmdletEngineBuilder.WithCommandLookupPoolFactory(CommandLookupPoolFactory);
+            }
+
+            return pssaCmdletEngineBuilder.Build(_pssaModulePath, _startupSessionState);
         }
 
         private PssaCmdletAnalysisEngine RecreateAnalysisEngine(PssaCmdletAnalysisEngine oldAnalysisEngine)
@@ -474,9 +493,15 @@ namespace Microsoft.PowerShell.EditorServices.Services
             {
                 if (disposing)
                 {
+                    // A recreated engine shares the pools of the engine it came from, so disposing either one
+                    // disposes them.
                     if (_analysisEngineLazy?.IsValueCreated == true)
                     {
                         _analysisEngineLazy.Value.Dispose();
+                    }
+                    else
+                    {
+                        _engineAwaitingRecreate?.Dispose();
                     }
 
                     _diagnosticsCancellationTokenSource?.Dispose();

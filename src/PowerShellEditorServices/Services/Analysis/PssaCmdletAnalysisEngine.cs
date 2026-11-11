@@ -34,6 +34,8 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
 
             private string[] _rules;
 
+            private Func<RunspacePool, InitialSessionState, RunspacePool> _createCommandLookupPool = CreateCommandLookupPool;
+
             /// <summary>
             /// Create a builder for PssaCmdletAnalysisEngine construction.
             /// </summary>
@@ -63,21 +65,56 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
             }
 
             /// <summary>
+            /// Replaces how the command lookup pool is created. The factory gets the analysis pool and the
+            /// startup session state, and returns an open pool or null.
+            /// </summary>
+            internal Builder WithCommandLookupPoolFactory(Func<RunspacePool, InitialSessionState, RunspacePool> createCommandLookupPool)
+            {
+                _createCommandLookupPool = createCommandLookupPool;
+                return this;
+            }
+
+            /// <summary>
             /// Attempts to build a PssaCmdletAnalysisEngine with the given configuration.
             /// If PSScriptAnalyzer cannot be found, this will return null.
             /// </summary>
+            /// <param name="pssaModulePath">The PSScriptAnalyzer module to import.</param>
+            /// <param name="startupSessionState">
+            /// The host's session state, or null for a default state. Analysis runs in a copy of it, and
+            /// PSScriptAnalyzer looks commands up in a pool built from it, so rules see the host's commands.
+            /// </param>
             /// <returns>A newly configured PssaCmdletAnalysisEngine, or null if PSScriptAnalyzer cannot be found.</returns>
-            public PssaCmdletAnalysisEngine Build(string pssaModulePath)
+            public PssaCmdletAnalysisEngine Build(string pssaModulePath, InitialSessionState startupSessionState = null)
             {
                 // RunspacePool takes care of queuing commands for us so we do not
                 // need to worry about executing concurrent commands
                 ILogger logger = _loggerFactory.CreateLogger<PssaCmdletAnalysisEngine>();
 
                 logger.LogDebug("Creating PSScriptAnalyzer runspace with module at: '{Path}'", pssaModulePath);
-                RunspacePool pssaRunspacePool = CreatePssaRunspacePool(pssaModulePath);
-                PssaCmdletAnalysisEngine cmdletAnalysisEngine = new(logger, pssaRunspacePool, _rules, _settingsParameter);
+                RunspacePool pssaRunspacePool = CreatePssaRunspacePool(pssaModulePath, startupSessionState);
+                RunspacePool commandLookupPool = TryCreateCommandLookupPool(logger, pssaRunspacePool, startupSessionState);
+                PssaCmdletAnalysisEngine cmdletAnalysisEngine = new(logger, pssaRunspacePool, commandLookupPool, _rules, _settingsParameter);
                 cmdletAnalysisEngine.LogAvailablePssaFeatures();
                 return cmdletAnalysisEngine;
+            }
+
+            // Analysis must not depend on the lookup pool: without one, PSScriptAnalyzer uses its stock lookups.
+            private RunspacePool TryCreateCommandLookupPool(ILogger logger, RunspacePool analysisPool, InitialSessionState startupSessionState)
+            {
+                if (startupSessionState is null)
+                {
+                    return null;
+                }
+
+                try
+                {
+                    return _createCommandLookupPool(analysisPool, startupSessionState);
+                }
+                catch (Exception e)
+                {
+                    logger.LogWarning(e, "Could not create the PSScriptAnalyzer command lookup pool; rules will look commands up in a default session state");
+                    return null;
+                }
             }
         }
 
@@ -99,6 +136,10 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
 
         private readonly RunspacePool _analysisRunspacePool;
 
+        // Built from the host's startup state and passed to PSScriptAnalyzer, which looks commands up in it.
+        // Shared with the engines that RecreateWith* returns, and disposed with the analysis pool.
+        internal readonly RunspacePool _commandLookupPool;
+
         internal readonly object _settingsParameter;
 
         internal readonly string[] _rulesToInclude;
@@ -106,11 +147,13 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
         private PssaCmdletAnalysisEngine(
             ILogger logger,
             RunspacePool analysisRunspacePool,
+            RunspacePool commandLookupPool,
             string[] rulesToInclude = default,
             object analysisSettingsParameter = default)
         {
             _logger = logger;
             _analysisRunspacePool = analysisRunspacePool;
+            _commandLookupPool = commandLookupPool;
             _rulesToInclude = rulesToInclude;
             _settingsParameter = analysisSettingsParameter;
         }
@@ -142,6 +185,8 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
             {
                 psCommand.AddParameter("Range", rangeList);
             }
+
+            AddCommandLookupPool(psCommand);
 
             PowerShellResult result = await InvokePowerShellAsync(psCommand).ConfigureAwait(false);
 
@@ -212,18 +257,22 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
                 command.AddParameter("IncludeRule", _rulesToInclude);
             }
 
+            AddCommandLookupPool(command);
+
             return GetSemanticMarkersFromCommandAsync(command);
         }
 
         public PssaCmdletAnalysisEngine RecreateWithNewSettings(string settingsPath) => new(
             _logger,
             _analysisRunspacePool,
+            _commandLookupPool,
             rulesToInclude: null,
             analysisSettingsParameter: settingsPath);
 
         public PssaCmdletAnalysisEngine RecreateWithRules(string[] rules) => new(
             _logger,
             _analysisRunspacePool,
+            _commandLookupPool,
             rulesToInclude: rules,
             analysisSettingsParameter: null);
 
@@ -237,6 +286,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
                 if (disposing)
                 {
                     _analysisRunspacePool.Dispose();
+                    _commandLookupPool?.Dispose();
                 }
 
                 disposedValue = true;
@@ -249,6 +299,16 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
             Dispose(true);
 
         #endregion
+
+        // Only Invoke-ScriptAnalyzer and Invoke-Formatter take the pool: both reach PSScriptAnalyzer's command
+        // cache. Get-ScriptAnalyzerRule makes no lookup and must not get the parameter.
+        private void AddCommandLookupPool(PSCommand command)
+        {
+            if (_commandLookupPool is not null)
+            {
+                command.AddParameter("CommandLookupPool", _commandLookupPool);
+            }
+        }
 
         private async Task<ScriptFileMarker[]> GetSemanticMarkersFromCommandAsync(PSCommand command)
         {
@@ -354,20 +414,56 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
         }
 
         /// <summary>
+        /// Create the pool PSScriptAnalyzer looks commands up in: up to 10 runspaces from the startup state, each
+        /// with a default host. Returns null when the loaded PSScriptAnalyzer does not take -CommandLookupPool.
+        /// </summary>
+        private static RunspacePool CreateCommandLookupPool(RunspacePool analysisPool, InitialSessionState startupSessionState)
+        {
+            if (!PssaTakesCommandLookupPool(analysisPool))
+            {
+                return null;
+            }
+
+            // The one-argument overload gives the pool a default host and its own copy of the state.
+            RunspacePool commandLookupPool = RunspaceFactory.CreateRunspacePool(startupSessionState);
+            commandLookupPool.SetMaxRunspaces(10);
+            try
+            {
+                commandLookupPool.Open();
+            }
+            catch
+            {
+                commandLookupPool.Dispose();
+                throw;
+            }
+
+            return commandLookupPool;
+        }
+
+        private static bool PssaTakesCommandLookupPool(RunspacePool analysisPool)
+        {
+            using PowerShell pwsh = PowerShell.Create(RunspaceMode.NewRunspace);
+            pwsh.RunspacePool = analysisPool;
+            pwsh.AddCommand("Get-Command").AddParameter("Name", new[] { "Invoke-ScriptAnalyzer", "Invoke-Formatter" });
+            Collection<CommandInfo> commands = pwsh.Invoke<CommandInfo>();
+            return commands.Count == 2 && commands.All(command => command.Parameters.ContainsKey("CommandLookupPool"));
+        }
+
+        /// <summary>
         /// Create a new runspace pool around a PSScriptAnalyzer module for asynchronous script analysis tasks.
         /// This looks for the latest version of PSScriptAnalyzer on the path and loads that.
         /// </summary>
         /// <returns>A runspace pool with PSScriptAnalyzer loaded for running script analysis tasks.</returns>
-        private static RunspacePool CreatePssaRunspacePool(string pssaModulePath)
+        private static RunspacePool CreatePssaRunspacePool(string pssaModulePath, InitialSessionState startupSessionState)
         {
             using PowerShell pwsh = PowerShell.Create(RunspaceMode.NewRunspace);
 
             // Now that we know where the PSScriptAnalyzer we want to use is, create a base
-            // session state with PSScriptAnalyzer loaded
-            //
-            // We intentionally use `CreateDefault2()` as it loads `Microsoft.PowerShell.Core`
-            // only, which is a more minimal and therefore safer state.
-            InitialSessionState sessionState = InitialSessionState.CreateDefault2();
+            // session state with PSScriptAnalyzer loaded. Without a startup state we use
+            // `CreateDefault2()`, which loads `Microsoft.PowerShell.Core` only. With one, rules
+            // see the host's commands and aliases. Copy it first: the host builds its own
+            // runspaces from the same object, and the changes below must not reach them.
+            InitialSessionState sessionState = startupSessionState?.Clone() ?? InitialSessionState.CreateDefault2();
 
             // We set the runspace's execution policy `Bypass` so we can always import our bundled
             // PSScriptAnalyzer module.
