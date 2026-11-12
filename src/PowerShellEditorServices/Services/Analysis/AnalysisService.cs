@@ -101,13 +101,14 @@ namespace Microsoft.PowerShell.EditorServices.Services
 
         private readonly InitialSessionState _startupSessionState;
 
-        // The engine a pending settings change will recreate from. It owns the pools until the new
-        // engine is created, so Dispose must reach it when that never happens.
-        private PssaCmdletAnalysisEngine _engineAwaitingRecreate;
+        // The engines Build created. Every engine recreated from one shares its pools, so disposing these
+        // closes all of this service's pools, whatever the engine Lazy holds (or has not created) by then.
+        private readonly List<PssaCmdletAnalysisEngine> _builtEngines = new();
 
-        // Set when disposal starts. An engine built after that (a pending analysis can still build one) is
-        // disposed as soon as it exists, so its pools do not outlive the service.
-        private volatile bool _disposeStarted;
+        private readonly object _builtEnginesLock = new();
+
+        // Guarded by _builtEnginesLock. An engine built after this is set is disposed at once.
+        private bool _disposeStarted;
 
         private string _pssaSettingsFilePath;
 
@@ -293,7 +294,6 @@ namespace Microsoft.PowerShell.EditorServices.Services
 
             // Clear the open file markers and set the new engine factory
             ClearOpenFileMarkers();
-            _engineAwaitingRecreate = currentAnalysisEngine;
             _analysisEngineLazy = new Lazy<PssaCmdletAnalysisEngine>(() => RecreateAnalysisEngine(currentAnalysisEngine));
         }
 
@@ -319,16 +319,23 @@ namespace Microsoft.PowerShell.EditorServices.Services
                 pssaCmdletEngineBuilder.WithCommandLookupPoolFactory(CommandLookupPoolFactory);
             }
 
-            return DisposeIfServiceDisposed(pssaCmdletEngineBuilder.Build(_pssaModulePath, _startupSessionState));
+            return TrackBuiltEngine(pssaCmdletEngineBuilder.Build(_pssaModulePath, _startupSessionState));
         }
 
-        private PssaCmdletAnalysisEngine DisposeIfServiceDisposed(PssaCmdletAnalysisEngine engine)
+        // A pending analysis can still build the engine after the session has closed: such an engine is
+        // disposed as soon as Build returns.
+        private PssaCmdletAnalysisEngine TrackBuiltEngine(PssaCmdletAnalysisEngine engine)
         {
-            if (_disposeStarted)
+            lock (_builtEnginesLock)
             {
-                engine?.Dispose();
+                if (!_disposeStarted)
+                {
+                    _builtEngines.Add(engine);
+                    return engine;
+                }
             }
 
+            engine.Dispose();
             return engine;
         }
 
@@ -507,17 +514,16 @@ namespace Microsoft.PowerShell.EditorServices.Services
             {
                 if (disposing)
                 {
-                    _disposeStarted = true;
-
-                    // A recreated engine shares the pools of the engine it came from, so disposing either one
-                    // disposes them.
-                    if (_analysisEngineLazy?.IsValueCreated == true)
+                    PssaCmdletAnalysisEngine[] builtEngines;
+                    lock (_builtEnginesLock)
                     {
-                        _analysisEngineLazy.Value.Dispose();
+                        _disposeStarted = true;
+                        builtEngines = _builtEngines.ToArray();
                     }
-                    else
+
+                    foreach (PssaCmdletAnalysisEngine builtEngine in builtEngines)
                     {
-                        _engineAwaitingRecreate?.Dispose();
+                        builtEngine.Dispose();
                     }
 
                     // Cancel first: disposing the source does not cancel a pending delayed analysis.

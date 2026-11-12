@@ -4,6 +4,7 @@
 using System;
 using System.Management.Automation;
 using System.Management.Automation.Runspaces;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.PowerShell.EditorServices.Hosting;
@@ -89,6 +90,28 @@ namespace PowerShellEditorServices.Test.Services.Analysis
             // A pending analysis can still build the engine after the session has closed.
             analysisService.Dispose();
             RunspacePool lookupPool = analysisService.AnalysisEngine._commandLookupPool;
+
+            Assert.Equal(RunspacePoolState.Closed, lookupPool.RunspacePoolStateInfo.State);
+        }
+
+        [Fact]
+        public async Task AnEngineThatFinishesBuildingDuringDisposeHasItsLookupPoolClosed()
+        {
+            AnalysisService analysisService = CreateAnalysisService(InitialSessionState.CreateDefault2());
+            using ManualResetEventSlim building = new();
+            using ManualResetEventSlim release = new();
+            analysisService.CommandLookupPoolFactory = (_, startupSessionState) =>
+            {
+                building.Set();
+                release.Wait();
+                return OpenPool(startupSessionState);
+            };
+
+            Task<PssaCmdletAnalysisEngine> build = Task.Run(() => analysisService.AnalysisEngine);
+            Assert.True(building.Wait(TimeSpan.FromSeconds(30)), "The engine did not start building");
+            analysisService.Dispose();
+            release.Set();
+            RunspacePool lookupPool = (await build)._commandLookupPool;
 
             Assert.Equal(RunspacePoolState.Closed, lookupPool.RunspacePoolStateInfo.State);
         }
