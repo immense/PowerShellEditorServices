@@ -108,7 +108,13 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
 
                 try
                 {
-                    return _createCommandLookupPool(analysisPool, startupSessionState);
+                    RunspacePool commandLookupPool = _createCommandLookupPool(analysisPool, startupSessionState);
+                    if (commandLookupPool is null)
+                    {
+                        logger.LogInformation("PSScriptAnalyzer does not take -CommandLookupPool; rules will look commands up in a default session state");
+                    }
+
+                    return commandLookupPool;
                 }
                 catch (Exception e)
                 {
@@ -285,8 +291,14 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
             {
                 if (disposing)
                 {
-                    _analysisRunspacePool.Dispose();
-                    _commandLookupPool?.Dispose();
+                    try
+                    {
+                        _analysisRunspacePool.Dispose();
+                    }
+                    finally
+                    {
+                        _commandLookupPool?.Dispose();
+                    }
                 }
 
                 disposedValue = true;
