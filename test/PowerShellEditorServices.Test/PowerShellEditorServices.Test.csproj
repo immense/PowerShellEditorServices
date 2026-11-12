@@ -47,14 +47,6 @@
     <Service Include="{82a7f48d-3b50-4b1e-b82e-3ada8210c358}" />
   </ItemGroup>
 
-  <!-- TODO: DebugServiceTests.cs still calls the debugger API as it was before this fork changed
-       DebugService.SetLineBreakpointsAsync (now takes a ScriptFile), ConfigurationDoneHandler (now
-       takes a runspace context) and PsesHostFactory.Create. It does not compile, and it kept every
-       other test in this project from running. Port it to the fork's API, then remove this line. -->
-  <ItemGroup>
-    <Compile Remove="Debugging\DebugServiceTests.cs" />
-  </ItemGroup>
-
   <ItemGroup>
     <None Include="Fixtures\**">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
