@@ -32,7 +32,9 @@ namespace Microsoft.PowerShell.EditorServices.Server
         private readonly Stream _outputStream;
         private readonly HostStartupInfo _hostDetails;
         private readonly TaskCompletionSource<bool> _serverStart;
+        private static readonly System.TimeSpan s_exitGracePeriod = System.TimeSpan.FromSeconds(1);
         private PsesInternalHost _psesHost;
+        private EndOfInputSignalingStream _input;
 
         /// <summary>
         /// Create a new language server instance.
@@ -77,7 +79,7 @@ namespace Microsoft.PowerShell.EditorServices.Server
             LanguageServer = await OmniSharp.Extensions.LanguageServer.Server.LanguageServer.From(options =>
             {
                 options
-                    .WithInput(_inputStream)
+                    .WithInput(_input = new EndOfInputSignalingStream(_inputStream))
                     .WithOutput(_outputStream)
                     .WithServices(serviceCollection =>
                     {
@@ -174,7 +176,23 @@ namespace Microsoft.PowerShell.EditorServices.Server
         public async Task WaitForShutdown()
         {
             await _serverStart.Task.ConfigureAwait(false);
-            await LanguageServer.WaitForExit.ConfigureAwait(false);
+
+            // Only the exit notification completes WaitForExit. A client that closes the stream right after
+            // sending it can lose it, and then the session never ends: its host, runspaces and pools stay
+            // alive in the process. Once the input has ended, give the exit notification a moment, then
+            // run the shutdown and exit handlers ourselves.
+            Task exit = LanguageServer.WaitForExit;
+            await Task.WhenAny(exit, _input.Ended).ConfigureAwait(false);
+            if (!exit.IsCompleted)
+            {
+                await Task.WhenAny(exit, Task.Delay(s_exitGracePeriod)).ConfigureAwait(false);
+                if (!exit.IsCompleted && LanguageServer is OmniSharp.Extensions.LanguageServer.Server.LanguageServer server)
+                {
+                    server.ForcefulShutdown();
+                }
+            }
+
+            await exit.ConfigureAwait(false);
 
             // Nothing disposes the server's service container, and the analysis service owns runspace
             // pools. A host that runs several sessions in one process would keep every session's pools.
