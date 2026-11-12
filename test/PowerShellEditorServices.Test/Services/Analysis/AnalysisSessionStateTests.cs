@@ -81,6 +81,19 @@ namespace PowerShellEditorServices.Test.Services.Analysis
         }
 
         [Fact]
+        public void AnEngineFirstBuiltAfterDisposeHasItsLookupPoolClosed()
+        {
+            AnalysisService analysisService = CreateAnalysisService(InitialSessionState.CreateDefault2());
+            analysisService.CommandLookupPoolFactory = (_, startupSessionState) => OpenPool(startupSessionState);
+
+            // A pending analysis can still build the engine after the session has closed.
+            analysisService.Dispose();
+            RunspacePool lookupPool = analysisService.AnalysisEngine._commandLookupPool;
+
+            Assert.Equal(RunspacePoolState.Closed, lookupPool.RunspacePoolStateInfo.State);
+        }
+
+        [Fact]
         public void DisposeClosesTheLookupPoolAfterASettingsChangeWithNoAnalysis()
         {
             AnalysisService analysisService = CreateAnalysisService(InitialSessionState.CreateDefault2());

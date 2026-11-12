@@ -105,6 +105,10 @@ namespace Microsoft.PowerShell.EditorServices.Services
         // engine is created, so Dispose must reach it when that never happens.
         private PssaCmdletAnalysisEngine _engineAwaitingRecreate;
 
+        // Set when disposal starts. An engine built after that (a pending analysis can still build one) is
+        // disposed as soon as it exists, so its pools do not outlive the service.
+        private volatile bool _disposeStarted;
+
         private string _pssaSettingsFilePath;
 
         public AnalysisService(
@@ -315,7 +319,17 @@ namespace Microsoft.PowerShell.EditorServices.Services
                 pssaCmdletEngineBuilder.WithCommandLookupPoolFactory(CommandLookupPoolFactory);
             }
 
-            return pssaCmdletEngineBuilder.Build(_pssaModulePath, _startupSessionState);
+            return DisposeIfServiceDisposed(pssaCmdletEngineBuilder.Build(_pssaModulePath, _startupSessionState));
+        }
+
+        private PssaCmdletAnalysisEngine DisposeIfServiceDisposed(PssaCmdletAnalysisEngine engine)
+        {
+            if (_disposeStarted)
+            {
+                engine?.Dispose();
+            }
+
+            return engine;
         }
 
         private PssaCmdletAnalysisEngine RecreateAnalysisEngine(PssaCmdletAnalysisEngine oldAnalysisEngine)
@@ -493,6 +507,8 @@ namespace Microsoft.PowerShell.EditorServices.Services
             {
                 if (disposing)
                 {
+                    _disposeStarted = true;
+
                     // A recreated engine shares the pools of the engine it came from, so disposing either one
                     // disposes them.
                     if (_analysisEngineLazy?.IsValueCreated == true)
@@ -502,6 +518,16 @@ namespace Microsoft.PowerShell.EditorServices.Services
                     else
                     {
                         _engineAwaitingRecreate?.Dispose();
+                    }
+
+                    // Cancel first: disposing the source does not cancel a pending delayed analysis.
+                    try
+                    {
+                        _diagnosticsCancellationTokenSource?.Cancel();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        // StartScriptDiagnostics replaced and disposed it meanwhile.
                     }
 
                     _diagnosticsCancellationTokenSource?.Dispose();
