@@ -176,6 +176,10 @@ namespace Microsoft.PowerShell.EditorServices.Server
             await _serverStart.Task.ConfigureAwait(false);
             await LanguageServer.WaitForExit.ConfigureAwait(false);
 
+            // Nothing disposes the server's service container, and the analysis service owns runspace
+            // pools. A host that runs several sessions in one process would keep every session's pools.
+            LanguageServer.Services.GetService<AnalysisService>()?.Dispose();
+
             // Doing this means we're able to route through any exceptions experienced on the pipeline thread
             _psesHost.TriggerShutdown();
             await _psesHost.Shutdown.ConfigureAwait(false);
