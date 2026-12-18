@@ -92,6 +92,10 @@ namespace Microsoft.PowerShell.EditorServices.Services
 
         private readonly ConcurrentDictionary<ScriptFile, CorrectionTableEntry> _mostRecentCorrectionsByFile = new();
 
+        private readonly object _lifetimeLock = new();
+        private readonly HostStartupInfo _hostInfo;
+        // Settings-only replacements share the original pools, even before their lazy value is read.
+        private PssaCmdletAnalysisEngine _poolOwner;
         private Lazy<PssaCmdletAnalysisEngine> _analysisEngineLazy;
 
         private CancellationTokenSource _diagnosticsCancellationTokenSource;
@@ -113,6 +117,7 @@ namespace Microsoft.PowerShell.EditorServices.Services
             _configurationService = configurationService;
             _workspaceService = workspaceService;
             _analysisEngineLazy = new Lazy<PssaCmdletAnalysisEngine>(InstantiateAnalysisEngine);
+            _hostInfo = hostInfo;
             _pssaModulePath = Path.Combine(hostInfo.BundledModulePath, "PSScriptAnalyzer");
         }
 
@@ -281,7 +286,7 @@ namespace Microsoft.PowerShell.EditorServices.Services
 
         internal PssaCmdletAnalysisEngine InstantiateAnalysisEngine()
         {
-            PssaCmdletAnalysisEngine.Builder pssaCmdletEngineBuilder = new(_loggerFactory);
+            PssaCmdletAnalysisEngine.Builder pssaCmdletEngineBuilder = new(_loggerFactory) { StartupState = _hostInfo.InitialSessionState };
 
             // If there's a settings file use that
             if (TryFindSettingsFile(out string settingsFilePath))
@@ -296,7 +301,17 @@ namespace Microsoft.PowerShell.EditorServices.Services
                 pssaCmdletEngineBuilder.WithIncludedRules(s_defaultRules);
             }
 
-            return pssaCmdletEngineBuilder.Build(_pssaModulePath);
+            lock (_lifetimeLock)
+            {
+                if (disposedValue)
+                {
+                    ObjectDisposedException exception = new(nameof(AnalysisService));
+                    _logger.LogDebug(exception, "Analysis service shut down before the analysis engine could start.");
+                    throw exception;
+                }
+
+                return _poolOwner = pssaCmdletEngineBuilder.Build(_pssaModulePath);
+            }
         }
 
         private PssaCmdletAnalysisEngine RecreateAnalysisEngine(PssaCmdletAnalysisEngine oldAnalysisEngine)
@@ -470,19 +485,20 @@ namespace Microsoft.PowerShell.EditorServices.Services
 
         protected virtual void Dispose(bool disposing)
         {
-            if (!disposedValue)
+            lock (_lifetimeLock)
             {
-                if (disposing)
+                if (disposedValue)
                 {
-                    if (_analysisEngineLazy?.IsValueCreated == true)
-                    {
-                        _analysisEngineLazy.Value.Dispose();
-                    }
-
-                    _diagnosticsCancellationTokenSource?.Dispose();
+                    return;
                 }
 
                 disposedValue = true;
+            }
+
+            if (disposing)
+            {
+                _poolOwner?.Dispose();
+                _diagnosticsCancellationTokenSource?.Dispose();
             }
         }
 
