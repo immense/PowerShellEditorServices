@@ -174,20 +174,26 @@ namespace Microsoft.PowerShell.EditorServices.Server
         public async Task WaitForShutdown()
         {
             await _serverStart.Task.ConfigureAwait(false);
-            try
-            {
-                // The bridge may close the pipe before the exit notification reaches us.
-                Task completed = await Task.WhenAny(LanguageServer.WaitForExit, _inputStream.Ended).ConfigureAwait(false);
-                await completed.ConfigureAwait(false);
-            }
-            finally
-            {
-                LanguageServer.Services.GetService<AnalysisService>()?.Dispose();
-            }
+            await WaitForSessionEndAsync(LanguageServer.WaitForExit, _inputStream,
+                () => LanguageServer.Services.GetService<AnalysisService>()?.Dispose()).ConfigureAwait(false);
 
             // Doing this means we're able to route through any exceptions experienced on the pipeline thread
             _psesHost.TriggerShutdown();
             await _psesHost.Shutdown.ConfigureAwait(false);
+        }
+
+        internal static async Task WaitForSessionEndAsync(Task exit, SessionInput input, System.Action disposeAnalysis)
+        {
+            try
+            {
+                // The bridge may close the pipe before the exit notification reaches us.
+                Task completed = await Task.WhenAny(exit, input.Ended).ConfigureAwait(false);
+                await completed.ConfigureAwait(false);
+            }
+            finally
+            {
+                disposeAnalysis();
+            }
         }
     }
 }

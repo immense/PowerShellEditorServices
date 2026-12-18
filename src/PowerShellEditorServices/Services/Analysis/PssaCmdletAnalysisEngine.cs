@@ -80,14 +80,17 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
                 RunspacePool lookup = null;
                 try
                 {
-                    if (StartupState != null)
+                    HashSet<string> lookupCommands = StartupState == null
+                        ? new(StringComparer.OrdinalIgnoreCase)
+                        : GetLookupCommands(analysis);
+                    if (lookupCommands.Count > 0)
                     {
                         lookup = RunspaceFactory.CreateRunspacePool(StartupState.Clone());
                         lookup.SetMaxRunspaces(10);
                         lookup.Open();
                     }
 
-                    PssaCmdletAnalysisEngine engine = new(logger, analysis, lookup, _rules, _settingsParameter);
+                    PssaCmdletAnalysisEngine engine = new(logger, analysis, lookup, lookupCommands, _rules, _settingsParameter);
                     engine.LogAvailablePssaFeatures();
                     return engine;
                 }
@@ -118,6 +121,25 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
 
         private readonly RunspacePool _analysisRunspacePool;
         private readonly RunspacePool _lookupPool;
+        private readonly HashSet<string> _lookupCommands;
+
+        internal static HashSet<string> GetLookupCommands(RunspacePool analysis)
+        {
+            using PowerShell pwsh = PowerShell.Create(RunspaceMode.NewRunspace);
+            pwsh.RunspacePool = analysis;
+            pwsh.AddCommand("Microsoft.PowerShell.Core\\Get-Command")
+                .AddParameter("Name", new[] { "Invoke-ScriptAnalyzer", "Invoke-Formatter" });
+            HashSet<string> commands = new(StringComparer.OrdinalIgnoreCase);
+            foreach (CommandInfo command in pwsh.Invoke<CommandInfo>())
+            {
+                if (command.Parameters?.ContainsKey("CommandLookupPool") == true)
+                {
+                    commands.Add(command.Name);
+                }
+            }
+
+            return commands;
+        }
 
         internal readonly object _settingsParameter;
 
@@ -127,12 +149,14 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
             ILogger logger,
             RunspacePool analysisRunspacePool,
             RunspacePool lookupPool,
+            HashSet<string> lookupCommands,
             string[] rulesToInclude = default,
             object analysisSettingsParameter = default)
         {
             _logger = logger;
             _analysisRunspacePool = analysisRunspacePool;
             _lookupPool = lookupPool;
+            _lookupCommands = lookupCommands;
             _rulesToInclude = rulesToInclude;
             _settingsParameter = analysisSettingsParameter;
         }
@@ -160,7 +184,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
                 .AddParameter("ScriptDefinition", scriptDefinition)
                 .AddParameter("Settings", formatSettings);
 
-            if (_lookupPool != null)
+            if (_lookupCommands.Contains("Invoke-Formatter"))
             {
                 psCommand.AddParameter("CommandLookupPool", _lookupPool);
             }
@@ -229,7 +253,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
                 .AddParameter("ScriptDefinition", scriptContent)
                 .AddParameter("Severity", s_scriptMarkerLevels);
 
-            if (_lookupPool != null)
+            if (_lookupCommands.Contains("Invoke-ScriptAnalyzer"))
             {
                 command.AddParameter("CommandLookupPool", _lookupPool);
             }
@@ -251,6 +275,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
             _logger,
             _analysisRunspacePool,
             _lookupPool,
+            _lookupCommands,
             rulesToInclude: null,
             analysisSettingsParameter: settingsPath);
 
@@ -258,6 +283,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
             _logger,
             _analysisRunspacePool,
             _lookupPool,
+            _lookupCommands,
             rulesToInclude: rules,
             analysisSettingsParameter: null);
 

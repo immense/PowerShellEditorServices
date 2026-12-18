@@ -305,7 +305,9 @@ namespace Microsoft.PowerShell.EditorServices.Services
             {
                 if (disposedValue)
                 {
-                    throw new ObjectDisposedException(nameof(AnalysisService));
+                    ObjectDisposedException exception = new(nameof(AnalysisService));
+                    _logger.LogDebug(exception, "Analysis service shut down before the analysis engine could start.");
+                    throw exception;
                 }
 
                 return _poolOwner = pssaCmdletEngineBuilder.Build(_pssaModulePath);
