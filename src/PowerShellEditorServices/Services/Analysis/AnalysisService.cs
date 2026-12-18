@@ -308,7 +308,7 @@ namespace Microsoft.PowerShell.EditorServices.Services
                     throw new ObjectDisposedException(nameof(AnalysisService));
                 }
 
-                return _poolOwner ??= pssaCmdletEngineBuilder.Build(_pssaModulePath);
+                return _poolOwner = pssaCmdletEngineBuilder.Build(_pssaModulePath);
             }
         }
 

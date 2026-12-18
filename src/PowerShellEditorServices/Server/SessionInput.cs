@@ -32,6 +32,21 @@ namespace Microsoft.PowerShell.EditorServices.Server
             }
         }
 
+        protected override void Dispose(bool disposing)
+        {
+            try
+            {
+                if (disposing)
+                {
+                    _input.Dispose();
+                }
+            }
+            finally
+            {
+                base.Dispose(disposing);
+            }
+        }
+
         private int Observe(int read, int count)
         {
             if (read == 0 && count > 0)
