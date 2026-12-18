@@ -28,6 +28,7 @@ namespace Microsoft.PowerShell.EditorServices.Server
         internal ILoggerFactory LoggerFactory { get; }
         internal ILanguageServer LanguageServer { get; private set; }
         private readonly LogLevel _minimumLogLevel;
+        private readonly ILogger<PsesLanguageServer> _logger;
         private readonly SessionInput _inputStream;
         private readonly Stream _outputStream;
         private readonly HostStartupInfo _hostDetails;
@@ -55,7 +56,8 @@ namespace Microsoft.PowerShell.EditorServices.Server
         {
             LoggerFactory = factory;
             _minimumLogLevel = (LogLevel)hostStartupInfo.LogLevel;
-            _inputStream = new SessionInput(inputStream);
+            _logger = factory.CreateLogger<PsesLanguageServer>();
+            _inputStream = new SessionInput(inputStream, _logger);
             _outputStream = outputStream;
             _hostDetails = hostStartupInfo;
             _serverStart = new TaskCompletionSource<bool>();
@@ -174,7 +176,7 @@ namespace Microsoft.PowerShell.EditorServices.Server
         public async Task WaitForShutdown()
         {
             await _serverStart.Task.ConfigureAwait(false);
-            await WaitForSessionEndAsync(LanguageServer.WaitForExit, _inputStream,
+            await WaitForSessionEndAsync(LanguageServer.WaitForExit, _inputStream, _logger,
                 () => LanguageServer.Services.GetService<AnalysisService>()?.Dispose()).ConfigureAwait(false);
 
             // Doing this means we're able to route through any exceptions experienced on the pipeline thread
@@ -182,12 +184,21 @@ namespace Microsoft.PowerShell.EditorServices.Server
             await _psesHost.Shutdown.ConfigureAwait(false);
         }
 
-        internal static async Task WaitForSessionEndAsync(Task exit, SessionInput input, System.Action disposeAnalysis)
+        internal static async Task WaitForSessionEndAsync(Task exit, SessionInput input, ILogger<PsesLanguageServer> logger, System.Action disposeAnalysis)
         {
             try
             {
                 // The bridge may close the pipe before the exit notification reaches us.
                 Task completed = await Task.WhenAny(exit, input.Ended).ConfigureAwait(false);
+                if (completed == input.Ended)
+                {
+                    _ = exit.ContinueWith(
+                        task => logger.LogWarning(task.Exception, "Language server exit failed after session input ended."),
+                        System.Threading.CancellationToken.None,
+                        TaskContinuationOptions.OnlyOnFaulted,
+                        TaskScheduler.Default);
+                }
+
                 await completed.ConfigureAwait(false);
             }
             finally

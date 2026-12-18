@@ -5,6 +5,7 @@ using System;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
 
 namespace Microsoft.PowerShell.EditorServices.Server
 {
@@ -13,7 +14,14 @@ namespace Microsoft.PowerShell.EditorServices.Server
         private readonly Stream _input;
         private readonly TaskCompletionSource<bool> _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        internal SessionInput(Stream input) => _input = input;
+        private readonly ILogger _logger;
+
+        internal SessionInput(Stream input, ILogger logger)
+        {
+            _input = input;
+            _logger = logger;
+        }
+
         internal Task Ended => _ended.Task;
 
         public override int Read(byte[] buffer, int offset, int count) =>
@@ -27,6 +35,11 @@ namespace Microsoft.PowerShell.EditorServices.Server
             }
             catch (Exception ex) when (ex is IOException or ObjectDisposedException)
             {
+                if (ex is IOException)
+                {
+                    _logger.LogWarning(ex, "Failed to read language server session input.");
+                }
+
                 _ended.TrySetResult(true);
                 throw;
             }
