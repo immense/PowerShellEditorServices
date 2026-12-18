@@ -28,7 +28,7 @@ namespace Microsoft.PowerShell.EditorServices.Server
         internal ILoggerFactory LoggerFactory { get; }
         internal ILanguageServer LanguageServer { get; private set; }
         private readonly LogLevel _minimumLogLevel;
-        private readonly Stream _inputStream;
+        private readonly SessionInput _inputStream;
         private readonly Stream _outputStream;
         private readonly HostStartupInfo _hostDetails;
         private readonly TaskCompletionSource<bool> _serverStart;
@@ -55,7 +55,7 @@ namespace Microsoft.PowerShell.EditorServices.Server
         {
             LoggerFactory = factory;
             _minimumLogLevel = (LogLevel)hostStartupInfo.LogLevel;
-            _inputStream = inputStream;
+            _inputStream = new SessionInput(inputStream);
             _outputStream = outputStream;
             _hostDetails = hostStartupInfo;
             _serverStart = new TaskCompletionSource<bool>();
@@ -174,7 +174,16 @@ namespace Microsoft.PowerShell.EditorServices.Server
         public async Task WaitForShutdown()
         {
             await _serverStart.Task.ConfigureAwait(false);
-            await LanguageServer.WaitForExit.ConfigureAwait(false);
+            try
+            {
+                // The bridge may close the pipe before the exit notification reaches us.
+                Task completed = await Task.WhenAny(LanguageServer.WaitForExit, _inputStream.Ended).ConfigureAwait(false);
+                await completed.ConfigureAwait(false);
+            }
+            finally
+            {
+                LanguageServer.Services.GetService<AnalysisService>()?.Dispose();
+            }
 
             // Doing this means we're able to route through any exceptions experienced on the pipeline thread
             _psesHost.TriggerShutdown();

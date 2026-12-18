@@ -40,6 +40,8 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
             /// <param name="loggerFactory">The logger to use.</param>
             public Builder(ILoggerFactory loggerFactory) => _loggerFactory = loggerFactory;
 
+            internal InitialSessionState StartupState { get; set; }
+
             /// <summary>
             /// Uses a settings file for PSSA rule configuration.
             /// </summary>
@@ -74,10 +76,27 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
                 ILogger logger = _loggerFactory.CreateLogger<PssaCmdletAnalysisEngine>();
 
                 logger.LogDebug("Creating PSScriptAnalyzer runspace with module at: '{Path}'", pssaModulePath);
-                RunspacePool pssaRunspacePool = CreatePssaRunspacePool(pssaModulePath);
-                PssaCmdletAnalysisEngine cmdletAnalysisEngine = new(logger, pssaRunspacePool, _rules, _settingsParameter);
-                cmdletAnalysisEngine.LogAvailablePssaFeatures();
-                return cmdletAnalysisEngine;
+                RunspacePool analysis = CreatePssaRunspacePool(pssaModulePath, StartupState);
+                RunspacePool lookup = null;
+                try
+                {
+                    if (StartupState != null)
+                    {
+                        lookup = RunspaceFactory.CreateRunspacePool(StartupState.Clone());
+                        lookup.SetMaxRunspaces(10);
+                        lookup.Open();
+                    }
+
+                    PssaCmdletAnalysisEngine engine = new(logger, analysis, lookup, _rules, _settingsParameter);
+                    engine.LogAvailablePssaFeatures();
+                    return engine;
+                }
+                catch
+                {
+                    lookup?.Dispose();
+                    analysis.Dispose();
+                    throw;
+                }
             }
         }
 
@@ -98,6 +117,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
         private readonly ILogger _logger;
 
         private readonly RunspacePool _analysisRunspacePool;
+        private readonly RunspacePool _lookupPool;
 
         internal readonly object _settingsParameter;
 
@@ -106,11 +126,13 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
         private PssaCmdletAnalysisEngine(
             ILogger logger,
             RunspacePool analysisRunspacePool,
+            RunspacePool lookupPool,
             string[] rulesToInclude = default,
             object analysisSettingsParameter = default)
         {
             _logger = logger;
             _analysisRunspacePool = analysisRunspacePool;
+            _lookupPool = lookupPool;
             _rulesToInclude = rulesToInclude;
             _settingsParameter = analysisSettingsParameter;
         }
@@ -137,6 +159,11 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
                 .AddCommand("Invoke-Formatter")
                 .AddParameter("ScriptDefinition", scriptDefinition)
                 .AddParameter("Settings", formatSettings);
+
+            if (_lookupPool != null)
+            {
+                psCommand.AddParameter("CommandLookupPool", _lookupPool);
+            }
 
             if (rangeList is not null)
             {
@@ -202,6 +229,11 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
                 .AddParameter("ScriptDefinition", scriptContent)
                 .AddParameter("Severity", s_scriptMarkerLevels);
 
+            if (_lookupPool != null)
+            {
+                command.AddParameter("CommandLookupPool", _lookupPool);
+            }
+
             object settingsValue = settings ?? _settingsParameter;
             if (settingsValue is not null)
             {
@@ -218,12 +250,14 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
         public PssaCmdletAnalysisEngine RecreateWithNewSettings(string settingsPath) => new(
             _logger,
             _analysisRunspacePool,
+            _lookupPool,
             rulesToInclude: null,
             analysisSettingsParameter: settingsPath);
 
         public PssaCmdletAnalysisEngine RecreateWithRules(string[] rules) => new(
             _logger,
             _analysisRunspacePool,
+            _lookupPool,
             rulesToInclude: rules,
             analysisSettingsParameter: null);
 
@@ -236,6 +270,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
             {
                 if (disposing)
                 {
+                    _lookupPool?.Dispose();
                     _analysisRunspacePool.Dispose();
                 }
 
@@ -358,16 +393,11 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
         /// This looks for the latest version of PSScriptAnalyzer on the path and loads that.
         /// </summary>
         /// <returns>A runspace pool with PSScriptAnalyzer loaded for running script analysis tasks.</returns>
-        private static RunspacePool CreatePssaRunspacePool(string pssaModulePath)
+        private static RunspacePool CreatePssaRunspacePool(string pssaModulePath, InitialSessionState startupState)
         {
             using PowerShell pwsh = PowerShell.Create(RunspaceMode.NewRunspace);
 
-            // Now that we know where the PSScriptAnalyzer we want to use is, create a base
-            // session state with PSScriptAnalyzer loaded
-            //
-            // We intentionally use `CreateDefault2()` as it loads `Microsoft.PowerShell.Core`
-            // only, which is a more minimal and therefore safer state.
-            InitialSessionState sessionState = InitialSessionState.CreateDefault2();
+            InitialSessionState sessionState = startupState?.Clone() ?? InitialSessionState.CreateDefault2();
 
             // We set the runspace's execution policy `Bypass` so we can always import our bundled
             // PSScriptAnalyzer module.
