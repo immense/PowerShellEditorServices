@@ -7,6 +7,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Management.Automation.Runspaces;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -98,6 +99,17 @@ namespace Microsoft.PowerShell.EditorServices.Services
 
         private readonly string _pssaModulePath;
 
+        private readonly InitialSessionState _startupSessionState;
+
+        // The engines Build created. Every engine recreated from one shares its pools, so disposing these
+        // closes all of this service's pools, whatever the engine Lazy holds (or has not created) by then.
+        private readonly List<PssaCmdletAnalysisEngine> _builtEngines = new();
+
+        private readonly object _builtEnginesLock = new();
+
+        // Set under _builtEnginesLock and read without the lock by in-flight diagnostics.
+        private volatile bool _disposeStarted;
+
         private string _pssaSettingsFilePath;
 
         public AnalysisService(
@@ -114,7 +126,13 @@ namespace Microsoft.PowerShell.EditorServices.Services
             _workspaceService = workspaceService;
             _analysisEngineLazy = new Lazy<PssaCmdletAnalysisEngine>(InstantiateAnalysisEngine);
             _pssaModulePath = Path.Combine(hostInfo.BundledModulePath, "PSScriptAnalyzer");
+            _startupSessionState = hostInfo.InitialSessionState;
         }
+
+        /// <summary>
+        /// Replaces how the engine creates its command lookup pool, for the engines this service creates.
+        /// </summary>
+        internal Func<RunspacePool, InitialSessionState, RunspacePool> CommandLookupPoolFactory { get; set; }
 
         /// <summary>
         /// The analysis engine to use for running script analysis.
@@ -296,7 +314,29 @@ namespace Microsoft.PowerShell.EditorServices.Services
                 pssaCmdletEngineBuilder.WithIncludedRules(s_defaultRules);
             }
 
-            return pssaCmdletEngineBuilder.Build(_pssaModulePath);
+            if (CommandLookupPoolFactory is not null)
+            {
+                pssaCmdletEngineBuilder.WithCommandLookupPoolFactory(CommandLookupPoolFactory);
+            }
+
+            return TrackBuiltEngine(pssaCmdletEngineBuilder.Build(_pssaModulePath, _startupSessionState));
+        }
+
+        // A pending analysis can still build the engine after the session has closed: such an engine is
+        // disposed as soon as Build returns.
+        private PssaCmdletAnalysisEngine TrackBuiltEngine(PssaCmdletAnalysisEngine engine)
+        {
+            lock (_builtEnginesLock)
+            {
+                if (!_disposeStarted)
+                {
+                    _builtEngines.Add(engine);
+                    return engine;
+                }
+            }
+
+            engine.Dispose();
+            return engine;
         }
 
         private PssaCmdletAnalysisEngine RecreateAnalysisEngine(PssaCmdletAnalysisEngine oldAnalysisEngine)
@@ -368,7 +408,27 @@ namespace Microsoft.PowerShell.EditorServices.Services
 
             foreach (ScriptFile scriptFile in filesToAnalyze)
             {
-                ScriptFileMarker[] semanticMarkers = await AnalysisEngine.AnalyzeScriptAsync(scriptFile.Contents).ConfigureAwait(false);
+                if (_disposeStarted)
+                {
+                    return;
+                }
+
+                ScriptFileMarker[] semanticMarkers;
+                try
+                {
+                    semanticMarkers = await AnalysisEngine.AnalyzeScriptAsync(scriptFile.Contents).ConfigureAwait(false);
+                }
+                catch (Exception e) when (_disposeStarted)
+                {
+                    // Shutdown can close the runspace pool while PowerShell is invoking the analyzer.
+                    _logger.LogDebug(e, "Analysis stopped during disposal");
+                    return;
+                }
+
+                if (_disposeStarted)
+                {
+                    return;
+                }
 
                 // Clear existing PSScriptAnalyzer markers (but keep parser errors where the source is "PowerShell")
                 // so that they are not duplicated when re-opening files.
@@ -474,12 +534,29 @@ namespace Microsoft.PowerShell.EditorServices.Services
             {
                 if (disposing)
                 {
-                    if (_analysisEngineLazy?.IsValueCreated == true)
+                    PssaCmdletAnalysisEngine[] builtEngines;
+                    lock (_builtEnginesLock)
                     {
-                        _analysisEngineLazy.Value.Dispose();
+                        _disposeStarted = true;
+                        builtEngines = _builtEngines.ToArray();
+                    }
+
+                    // Cancel first: disposing the source does not cancel a pending delayed analysis.
+                    try
+                    {
+                        _diagnosticsCancellationTokenSource?.Cancel();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        // StartScriptDiagnostics replaced and disposed it meanwhile.
                     }
 
                     _diagnosticsCancellationTokenSource?.Dispose();
+
+                    foreach (PssaCmdletAnalysisEngine builtEngine in builtEngines)
+                    {
+                        builtEngine.Dispose();
+                    }
                 }
 
                 disposedValue = true;
