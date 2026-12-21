@@ -101,9 +101,9 @@ namespace Microsoft.PowerShell.EditorServices.Server
 
         private int SignalIfEnded(int bytesRead, int count)
         {
-            if (bytesRead == 0 && count > 0)
+            if (bytesRead == 0 && count > 0 && _ended.TrySetResult(true))
             {
-                _ended.TrySetResult(true);
+                _logger.LogInformation("Language server input stream ended.");
             }
 
             return bytesRead;
