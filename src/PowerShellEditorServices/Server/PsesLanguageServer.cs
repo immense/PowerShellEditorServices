@@ -79,7 +79,7 @@ namespace Microsoft.PowerShell.EditorServices.Server
             LanguageServer = await OmniSharp.Extensions.LanguageServer.Server.LanguageServer.From(options =>
             {
                 options
-                    .WithInput(_input = new EndOfInputSignalingStream(_inputStream))
+                    .WithInput(_input = new EndOfInputSignalingStream(_inputStream, LoggerFactory.CreateLogger<PsesLanguageServer>()))
                     .WithOutput(_outputStream)
                     .WithServices(serviceCollection =>
                     {

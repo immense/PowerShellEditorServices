@@ -5,6 +5,7 @@ using System;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
 
 namespace Microsoft.PowerShell.EditorServices.Server
 {
@@ -17,7 +18,13 @@ namespace Microsoft.PowerShell.EditorServices.Server
         private readonly Stream _inner;
         private readonly TaskCompletionSource<bool> _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public EndOfInputSignalingStream(Stream inner) => _inner = inner;
+        private readonly ILogger _logger;
+
+        public EndOfInputSignalingStream(Stream inner, ILogger logger)
+        {
+            _inner = inner;
+            _logger = logger;
+        }
 
         /// <summary>Completes when the input has ended. It never faults.</summary>
         public Task Ended => _ended.Task;
@@ -42,9 +49,9 @@ namespace Microsoft.PowerShell.EditorServices.Server
             {
                 return SignalIfEnded(_inner.Read(buffer, offset, count), count);
             }
-            catch
+            catch (Exception exception)
             {
-                _ended.TrySetResult(true);
+                SignalFailure(exception);
                 throw;
             }
         }
@@ -59,9 +66,9 @@ namespace Microsoft.PowerShell.EditorServices.Server
             {
                 throw;
             }
-            catch
+            catch (Exception exception)
             {
-                _ended.TrySetResult(true);
+                SignalFailure(exception);
                 throw;
             }
         }
@@ -82,6 +89,14 @@ namespace Microsoft.PowerShell.EditorServices.Server
             }
 
             base.Dispose(disposing);
+        }
+
+        private void SignalFailure(Exception exception)
+        {
+            if (_ended.TrySetResult(true) && exception is IOException or ObjectDisposedException)
+            {
+                _logger.LogWarning(exception, "Language server input stream failed.");
+            }
         }
 
         private int SignalIfEnded(int bytesRead, int count)
