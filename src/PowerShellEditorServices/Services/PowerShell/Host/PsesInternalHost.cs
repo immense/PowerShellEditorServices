@@ -1105,6 +1105,7 @@ if (Get-Module -Name PSReadLine) {
                     _shouldExit = false;
                     PopPowerShell();
                 }
+                Thread.Sleep(100);
             }
         }
 
