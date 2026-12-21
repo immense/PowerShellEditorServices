@@ -19,6 +19,8 @@ using Microsoft.PowerShell.EditorServices.Services.TextDocument;
 using Microsoft.PowerShell.EditorServices.Test;
 using Microsoft.PowerShell.EditorServices.Test.Shared;
 using Microsoft.PowerShell.EditorServices.Utility;
+using OmniSharp.Extensions.DebugAdapter.Protocol.Models;
+using OmniSharp.Extensions.DebugAdapter.Protocol.Requests;
 using Xunit;
 
 namespace PowerShellEditorServices.Test.Debugging
@@ -359,6 +361,36 @@ namespace PowerShellEditorServices.Test.Debugging
 
             IReadOnlyList<LineBreakpoint> remainingBreakpoints = await GetConfirmedBreakpoints(debugScriptFile);
             Assert.Empty(remainingBreakpoints);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task HandlerLineBreakpointStopsAtRuntimeScriptPath(bool provider)
+        {
+            ScriptFile file = provider
+                ? workspace.GetFileBuffer("pspath://ScriptPSProvider/local/Function/Breakpoint.ps1", "$x = 42")
+                : GetDebugScript("GetChildItemTest.ps1");
+            const int line = 1;
+            BreakpointHandlers handler = new(
+                NullLoggerFactory.Instance, debugService, new DebugStateService(), workspace, psesHost);
+            SetBreakpointsResponse response = await handler.Handle(
+                new SetBreakpointsArguments
+                {
+                    Source = new Source { Path = file.FilePath },
+                    Breakpoints = new Container<SourceBreakpoint>(new SourceBreakpoint { Line = line })
+                },
+                CancellationToken.None);
+            Assert.True(Assert.Single(response.Breakpoints).Verified);
+
+            ConfigurationDoneHandler launcher = new(
+                NullLoggerFactory.Instance, null, debugService, null, null, psesHost, workspace, null, psesHost);
+            Task execution = launcher.LaunchScriptAsync(file.FilePath);
+            Task stopped = AssertDebuggerStopped(file.FilePath, line);
+            Assert.Same(stopped, await Task.WhenAny(stopped, execution));
+            await stopped;
+            debugService.Continue();
+            await execution;
         }
 
         [Fact]

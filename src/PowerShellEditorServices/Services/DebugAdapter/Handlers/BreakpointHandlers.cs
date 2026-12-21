@@ -82,9 +82,9 @@ namespace Microsoft.PowerShell.EditorServices.Handlers
                 };
             }
 
-            // Use the DocumentUri directly — the frontend now uses pspath:// URIs everywhere,
-            // so no normalization is needed.
-            string breakpointScriptPath = scriptFile.DocumentUri.ToString();
+            // PowerShell identifies disk scripts by filesystem path and provider scripts by pspath:// URI.
+            // A file:/// URI verifies but never matches the running disk script.
+            string breakpointScriptPath = scriptFile.FilePath;
             IReadOnlyList<BreakpointDetails> breakpointDetails = request.Breakpoints
                 .Select((srcBreakpoint) => BreakpointDetails.Create(
                     breakpointScriptPath,
