@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.PowerShell.EditorServices.Hosting;
+using Microsoft.PowerShell.EditorServices.Server;
 using Microsoft.PowerShell.EditorServices.Services;
 using Microsoft.PowerShell.EditorServices.Services.Analysis;
 using Microsoft.PowerShell.EditorServices.Services.Configuration;
@@ -51,6 +52,65 @@ namespace PowerShellEditorServices.Test.Services.Analysis
             RunspacePool pool = RunspaceFactory.CreateRunspacePool(sessionState);
             pool.Open();
             return pool;
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task PipeFailureSignalsEndAndLogsOriginalException(bool disposed)
+        {
+            RecordingLogger logger = new();
+            using EndOfInputSignalingStream input = new(disposed ? new MemoryStream() : new BrokenPipe(), logger);
+            byte[] buffer = new byte[1];
+            Exception failure;
+            if (disposed)
+            {
+                input.Dispose();
+                failure = Assert.Throws<ObjectDisposedException>(() => input.Read(buffer, 0, 1));
+            }
+            else
+            {
+                failure = await Assert.ThrowsAsync<IOException>(() => input.ReadAsync(buffer, 0, 1, CancellationToken.None));
+            }
+
+            Assert.True(input.Ended.IsCompleted);
+            Assert.True(logger.Warning.Task.IsCompleted);
+            Assert.Same(failure, await logger.Warning.Task);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task SessionEndClosesLookupPoolAndTriggersShutdown(bool exitFaults)
+        {
+            using AnalysisService analysis = CreateAnalysisService(InitialSessionState.CreateDefault2());
+            analysis.CommandLookupPoolFactory = (_, state) => OpenPool(state);
+            RunspacePool pool = analysis.AnalysisEngine._commandLookupPool;
+            using EndOfInputSignalingStream input = new(new MemoryStream(), NullLogger.Instance);
+            TaskCompletionSource<bool> exit = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            bool triggered = false;
+            Task shutdown = PsesLanguageServer.WaitForSessionEndAsync(
+                exit.Task, input, () => exit.SetResult(true), analysis.Dispose, () => triggered = true);
+
+            if (exitFaults)
+            {
+                IOException failure = new();
+                exit.SetException(failure);
+                Assert.Same(failure, await Assert.ThrowsAsync<IOException>(() => shutdown));
+            }
+            else
+            {
+                byte[] buffer = new byte[1];
+                await input.ReadAsync(buffer, 0, 0, CancellationToken.None);
+                Assert.False(input.Ended.IsCompleted);
+                Assert.Equal(0, await input.ReadAsync(buffer, 0, 1, CancellationToken.None));
+                Assert.Same(shutdown, await Task.WhenAny(shutdown, Task.Delay(5000)));
+                await shutdown;
+                Assert.True(exit.Task.IsCompleted);
+            }
+
+            Assert.Equal(RunspacePoolState.Closed, pool.RunspacePoolStateInfo.State);
+            Assert.True(triggered);
         }
 
         [Fact]
@@ -201,6 +261,26 @@ namespace PowerShellEditorServices.Test.Services.Analysis
             analysisService.Dispose();
 
             Assert.Equal(RunspacePoolState.Closed, lookupPool.RunspacePoolStateInfo.State);
+        }
+
+        private sealed class RecordingLogger : ILogger<PsesLanguageServer>
+        {
+            public TaskCompletionSource<Exception> Warning { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public IDisposable BeginScope<TState>(TState state) => throw new NotSupportedException();
+            public bool IsEnabled(LogLevel logLevel) => true;
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception exception, Func<TState, Exception, string> formatter)
+            {
+                if (logLevel == LogLevel.Warning)
+                {
+                    Warning.TrySetResult(exception);
+                }
+            }
+        }
+
+        private sealed class BrokenPipe : MemoryStream
+        {
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+                => Task.FromException<int>(new IOException());
         }
     }
 }

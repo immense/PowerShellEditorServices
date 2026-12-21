@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
@@ -32,7 +33,9 @@ namespace Microsoft.PowerShell.EditorServices.Server
         private readonly Stream _outputStream;
         private readonly HostStartupInfo _hostDetails;
         private readonly TaskCompletionSource<bool> _serverStart;
+        private static readonly TimeSpan s_exitGracePeriod = TimeSpan.FromSeconds(1);
         private PsesInternalHost _psesHost;
+        private EndOfInputSignalingStream _input;
 
         /// <summary>
         /// Create a new language server instance.
@@ -77,7 +80,7 @@ namespace Microsoft.PowerShell.EditorServices.Server
             LanguageServer = await OmniSharp.Extensions.LanguageServer.Server.LanguageServer.From(options =>
             {
                 options
-                    .WithInput(_inputStream)
+                    .WithInput(_input = new EndOfInputSignalingStream(_inputStream, LoggerFactory.CreateLogger<PsesLanguageServer>()))
                     .WithOutput(_outputStream)
                     .WithServices(serviceCollection =>
                     {
@@ -174,11 +177,51 @@ namespace Microsoft.PowerShell.EditorServices.Server
         public async Task WaitForShutdown()
         {
             await _serverStart.Task.ConfigureAwait(false);
-            await LanguageServer.WaitForExit.ConfigureAwait(false);
 
-            // Doing this means we're able to route through any exceptions experienced on the pipeline thread
-            _psesHost.TriggerShutdown();
+            await WaitForSessionEndAsync(
+                LanguageServer.WaitForExit,
+                _input,
+                () => (LanguageServer as OmniSharp.Extensions.LanguageServer.Server.LanguageServer)?.ForcefulShutdown(),
+                () => LanguageServer.Services.GetService<AnalysisService>()?.Dispose(),
+                _psesHost.TriggerShutdown).ConfigureAwait(false);
+
             await _psesHost.Shutdown.ConfigureAwait(false);
+        }
+
+        internal static async Task WaitForSessionEndAsync(
+            Task exit,
+            EndOfInputSignalingStream input,
+            Action forceShutdown,
+            Action disposeAnalysis,
+            Action triggerShutdown)
+        {
+            try
+            {
+                // A client can close the pipe before its exit notification is processed.
+                await Task.WhenAny(exit, input.Ended).ConfigureAwait(false);
+                if (!exit.IsCompleted)
+                {
+                    await Task.WhenAny(exit, Task.Delay(s_exitGracePeriod)).ConfigureAwait(false);
+                    if (!exit.IsCompleted)
+                    {
+                        forceShutdown();
+                    }
+                }
+
+                await exit.ConfigureAwait(false);
+            }
+            finally
+            {
+                try
+                {
+                    // The server's service container outlives the session and its runspace pools.
+                    disposeAnalysis();
+                }
+                finally
+                {
+                    triggerShutdown();
+                }
+            }
         }
     }
 }
