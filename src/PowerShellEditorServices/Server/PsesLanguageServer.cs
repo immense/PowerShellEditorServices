@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
@@ -32,7 +33,7 @@ namespace Microsoft.PowerShell.EditorServices.Server
         private readonly Stream _outputStream;
         private readonly HostStartupInfo _hostDetails;
         private readonly TaskCompletionSource<bool> _serverStart;
-        private static readonly System.TimeSpan s_exitGracePeriod = System.TimeSpan.FromSeconds(1);
+        private static readonly TimeSpan s_exitGracePeriod = TimeSpan.FromSeconds(1);
         private PsesInternalHost _psesHost;
         private EndOfInputSignalingStream _input;
 
@@ -190,9 +191,9 @@ namespace Microsoft.PowerShell.EditorServices.Server
         internal static async Task WaitForSessionEndAsync(
             Task exit,
             EndOfInputSignalingStream input,
-            System.Action forceShutdown,
-            System.Action disposeAnalysis,
-            System.Action triggerShutdown)
+            Action forceShutdown,
+            Action disposeAnalysis,
+            Action triggerShutdown)
         {
             try
             {
