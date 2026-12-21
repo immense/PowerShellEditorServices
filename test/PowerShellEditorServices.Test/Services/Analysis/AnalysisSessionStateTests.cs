@@ -26,10 +26,10 @@ namespace PowerShellEditorServices.Test.Services.Analysis
         // PSUseApprovedVerbs is one of the default rules, so this script always gets one marker.
         private const string ScriptWithUnapprovedVerb = "function Do-Work {}";
 
-        private static AnalysisService CreateAnalysisService(InitialSessionState startupSessionState) => new(
+        private static AnalysisService CreateAnalysisService(InitialSessionState startupSessionState, ConfigurationService configurationService = null) => new(
             NullLoggerFactory.Instance,
             languageServer: null,
-            configurationService: null,
+            configurationService,
             workspaceService: new WorkspaceService(NullLoggerFactory.Instance),
             new HostStartupInfo(
                 name: "",
@@ -220,6 +220,28 @@ namespace PowerShellEditorServices.Test.Services.Analysis
             var corrections = (System.Collections.IDictionary)typeof(AnalysisService).GetField(
                 "_mostRecentCorrectionsByFile", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(service);
             Assert.Equal(!dispose, corrections.Contains(file));
+        }
+
+        [Fact]
+        public async Task DiagnosticsStillRunForFilesWhoseDelayANewerRequestCancelled()
+        {
+            using AnalysisService service = CreateAnalysisService(InitialSessionState.CreateDefault2(), new ConfigurationService());
+            ScriptFile fileA = ScriptFile.Create(new Uri("file:///a.ps1"), ScriptWithUnapprovedVerb, new Version("7.0"));
+            ScriptFile fileB = ScriptFile.Create(new Uri("file:///b.ps1"), ScriptWithUnapprovedVerb, new Version("7.0"));
+
+            // Typing in A, then opening B inside the 750 ms delay, cancels A's pending run.
+            service.StartScriptDiagnostics(new[] { fileA });
+            service.StartScriptDiagnostics(new[] { fileB });
+
+            // The files are analyzed in request order, so A is done before B has markers.
+            DateTime deadline = DateTime.UtcNow.AddSeconds(60);
+            while (!fileB.DiagnosticMarkers.Exists(marker => marker.Source == "PSScriptAnalyzer") && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(50);
+            }
+
+            Assert.Contains(fileB.DiagnosticMarkers, marker => marker.RuleName == "PSUseApprovedVerbs");
+            Assert.Contains(fileA.DiagnosticMarkers, marker => marker.RuleName == "PSUseApprovedVerbs");
         }
 
         [Fact]
