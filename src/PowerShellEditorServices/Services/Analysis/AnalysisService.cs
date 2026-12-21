@@ -521,11 +521,6 @@ namespace Microsoft.PowerShell.EditorServices.Services
                         builtEngines = _builtEngines.ToArray();
                     }
 
-                    foreach (PssaCmdletAnalysisEngine builtEngine in builtEngines)
-                    {
-                        builtEngine.Dispose();
-                    }
-
                     // Cancel first: disposing the source does not cancel a pending delayed analysis.
                     try
                     {
@@ -537,6 +532,11 @@ namespace Microsoft.PowerShell.EditorServices.Services
                     }
 
                     _diagnosticsCancellationTokenSource?.Dispose();
+
+                    foreach (PssaCmdletAnalysisEngine builtEngine in builtEngines)
+                    {
+                        builtEngine.Dispose();
+                    }
                 }
 
                 disposedValue = true;
