@@ -97,6 +97,13 @@ namespace Microsoft.PowerShell.EditorServices.Services
 
         private CancellationTokenSource _diagnosticsCancellationTokenSource;
 
+        // Files of the newest diagnostics run while it is still in its delay. A newer request cancels
+        // that run, so it carries these files over. Guarded by _pendingDiagnosticsLock together with
+        // swapping and cancelling _diagnosticsCancellationTokenSource.
+        private readonly object _pendingDiagnosticsLock = new();
+
+        private ScriptFile[] _pendingDiagnosticsFiles = Array.Empty<ScriptFile>();
+
         private readonly string _pssaModulePath;
 
         private readonly InitialSessionState _startupSessionState;
@@ -155,17 +162,28 @@ namespace Microsoft.PowerShell.EditorServices.Services
 
             // If there's an existing task, we want to cancel it here;
             CancellationTokenSource cancellationSource = new();
-            CancellationTokenSource oldTaskCancellation = Interlocked.Exchange(ref _diagnosticsCancellationTokenSource, cancellationSource);
-            if (oldTaskCancellation is not null)
+            lock (_pendingDiagnosticsLock)
             {
-                try
+                // A run still in its delay has not analyzed its files and is about to be cancelled,
+                // so this run takes them over. A run past its delay clears them and finishes on its own.
+                filesToAnalyze = _pendingDiagnosticsFiles
+                    .Where(pending => !filesToAnalyze.Any(file => file.DocumentUri.Equals(pending.DocumentUri)))
+                    .Concat(filesToAnalyze)
+                    .ToArray();
+                _pendingDiagnosticsFiles = filesToAnalyze;
+
+                CancellationTokenSource oldTaskCancellation = Interlocked.Exchange(ref _diagnosticsCancellationTokenSource, cancellationSource);
+                if (oldTaskCancellation is not null)
                 {
-                    oldTaskCancellation.Cancel();
-                    oldTaskCancellation.Dispose();
-                }
-                catch (Exception e)
-                {
-                    _logger.LogError(e, "Exception occurred while cancelling analysis task");
+                    try
+                    {
+                        oldTaskCancellation.Cancel();
+                        oldTaskCancellation.Dispose();
+                    }
+                    catch (Exception e)
+                    {
+                        _logger.LogError(e, "Exception occurred while cancelling analysis task");
+                    }
                 }
             }
 
@@ -174,7 +192,7 @@ namespace Microsoft.PowerShell.EditorServices.Services
                 return;
             }
 
-            Task analysisTask = Task.Run(() => DelayThenInvokeDiagnosticsAsync(filesToAnalyze, _diagnosticsCancellationTokenSource.Token), _diagnosticsCancellationTokenSource.Token);
+            Task analysisTask = Task.Run(() => DelayThenInvokeDiagnosticsAsync(filesToAnalyze, cancellationSource.Token), cancellationSource.Token);
 
             // Ensure that any next corrections request will wait for this diagnostics publication
             foreach (ScriptFile file in filesToAnalyze)
@@ -397,6 +415,18 @@ namespace Microsoft.PowerShell.EditorServices.Services
             catch (TaskCanceledException)
             {
                 return;
+            }
+
+            // Cancelling happens under this lock, so either a newer request has already taken over
+            // these files, or none will: nothing is left to carry over once analysis starts.
+            lock (_pendingDiagnosticsLock)
+            {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                _pendingDiagnosticsFiles = Array.Empty<ScriptFile>();
             }
 
             // If we've made it past the delay period then we don't care

@@ -16,3 +16,4 @@
 | Analyze in the host's session state with a lookup pool | Reuse startup state and cancel diagnostics before disposal | seam | — |
 | End the session when input ends, and dispose analysis on exit | Release pools on EOF and failed shutdown | fix | — |
 | Port DebugServiceTests to this fork's debugger | Exercise hosted debugger APIs | test | — |
+| Carry pending diagnostics over when a newer request cancels them | Analyze files whose delayed run a newer request cancelled | fix | — |
