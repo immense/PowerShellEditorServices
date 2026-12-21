@@ -179,6 +179,32 @@ namespace PowerShellEditorServices.Test.Services.Analysis
         }
 
         [Fact]
+        public async Task DisposeCancelsPendingDiagnosticsBeforeClosingTheLookupPool()
+        {
+            using AnalysisService service = CreateAnalysisService(InitialSessionState.CreateDefault2());
+            service.CommandLookupPoolFactory = (_, state) => OpenPool(state);
+            RunspacePool pool = service.AnalysisEngine._commandLookupPool;
+
+            // Enter the delay synchronously so disposal cannot race Task.Run startup.
+            using CancellationTokenSource source = new();
+            typeof(AnalysisService).GetField("_diagnosticsCancellationTokenSource",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).SetValue(service, source);
+            ScriptFile file = ScriptFile.Create(new Uri("file:///pending.ps1"), ScriptWithUnapprovedVerb, new Version("7.0"));
+            Task pending = service.DelayThenInvokeDiagnosticsAsync(new[] { file }, source.Token);
+            Assert.False(pending.IsCompleted);
+            RunspacePoolState? stateAtCancellation = null;
+            using CancellationTokenRegistration registration = source.Token.Register(
+                () => stateAtCancellation = pool.RunspacePoolStateInfo.State);
+
+            service.Dispose();
+            await pending;
+
+            Assert.Equal(RunspacePoolState.Opened, stateAtCancellation);
+            Assert.Equal(RunspacePoolState.Closed, pool.RunspacePoolStateInfo.State);
+            Assert.Empty(file.DiagnosticMarkers);
+        }
+
+        [Fact]
         public void DisposeClosesTheLookupPoolAfterASettingsChangeWithNoAnalysis()
         {
             AnalysisService analysisService = CreateAnalysisService(InitialSessionState.CreateDefault2());
