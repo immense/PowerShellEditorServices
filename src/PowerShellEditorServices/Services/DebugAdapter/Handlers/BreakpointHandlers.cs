@@ -82,10 +82,8 @@ namespace Microsoft.PowerShell.EditorServices.Handlers
                 };
             }
 
-            // Use FilePath so the breakpoint Script matches the script's internal path
-            // (functionContext._file). For files on disk, FilePath is the filesystem path
-            // (matching what dot-source sets). For pspath:// URIs, FilePath is the URI
-            // (matching what Parser.ParseInput sets as the Extent.File).
+            // PowerShell identifies disk scripts by filesystem path and provider scripts by pspath:// URI.
+            // A file:/// URI verifies but never matches the running disk script.
             string breakpointScriptPath = scriptFile.FilePath;
             IReadOnlyList<BreakpointDetails> breakpointDetails = request.Breakpoints
                 .Select((srcBreakpoint) => BreakpointDetails.Create(
@@ -113,6 +111,7 @@ namespace Microsoft.PowerShell.EditorServices.Handlers
                     if ((currentMode & System.Management.Automation.DebugModes.LocalScript) == 0)
                     {
                         debugModeProp.SetValue(debugger, currentMode | System.Management.Automation.DebugModes.LocalScript);
+                        _logger.LogDebug($"Added LocalScript to the debugger's DebugMode (was {currentMode}) so breakpoints can be set before the script runs.");
                     }
 
                     updatedBreakpointDetails =

@@ -1575,7 +1575,6 @@ if (Get-Module -Name PSReadLine) {
                 }
             }
 
-
             // The debugger has officially started. We use this to later check if we should stop it.
             DebugContext.IsActive = true;
 
