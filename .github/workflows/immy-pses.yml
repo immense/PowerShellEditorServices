@@ -1,0 +1,133 @@
+name: Immy PSES
+
+on:
+  push:
+    branches:
+      - "immy/**"
+    tags:
+      - "immy/v*"
+  # Pull requests into a line, bridge or hotfix branch run only the shape checks; the branch push builds.
+  pull_request:
+    branches:
+      - "immy/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: 1
+  DOTNET_NOLOGO: 1
+  POWERSHELL_TELEMETRY_OPTOUT: 1
+
+jobs:
+  allowed-paths:
+    name: Only listed files differ from upstream
+    runs-on: ubuntu-24.04
+    steps:
+      # The whole history and every tag: the upstream tag this branch is based on must be reachable.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - run: immy/check-allowed-paths.sh
+      # A line branch names its base in immy/BASE: Microsoft's own tag object, contained in HEAD.
+      - name: The base in immy/BASE is upstream's tag
+        run: |
+          set -euo pipefail
+          tag=$(tr -d '[:space:]' < immy/BASE)
+          upstream=$(git ls-remote https://github.com/PowerShell/PowerShellEditorServices.git "refs/tags/$tag" | cut -f1)
+          [ -n "$upstream" ] && [ "$(git rev-parse "refs/tags/$tag")" = "$upstream" ] || { echo "$tag is not upstream's tag object"; exit 1; }
+          git merge-base --is-ancestor "$tag^{commit}" HEAD || { echo "HEAD does not contain $tag"; exit 1; }
+
+  merge-shape:
+    name: immy-merge-shape
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Upstream's release tags of the line
+        run: git fetch --quiet --no-tags https://github.com/PowerShell/PowerShellEditorServices.git '+refs/tags/v3.*:refs/tags/v3.*'
+      - name: Check the merge shape
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          TARGET: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -o pipefail
+          python3 -I immy/merge-shape.py --base "$BASE" --head "$HEAD" --target "$TARGET" --report immy/out/shape | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Remerge-diff and deletion report for the reviewer
+        if: always()
+        run: |
+          {
+            echo "### Remerge-diff"; echo '```diff'; head -c 60000 immy/out/shape/remerge-diff.txt; echo '```'
+            echo "### Deletion report"; echo '```'; head -c 60000 immy/out/shape/deletion-report.txt; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: The merge-shape tests
+        working-directory: immy/tests/merge-shape
+        run: python3 -m unittest -v
+
+  pack:
+    needs: allowed-paths
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - run: immy/version.sh | sed "s/^/VERSION=/" >> "$GITHUB_ENV"
+        shell: bash
+      - name: Build and run PowerShell 7.4 unit tests
+        shell: pwsh
+        run: |
+          ./tools/installPSResources.ps1
+          Invoke-Build -File ./PowerShellEditorServices.build.ps1 -Configuration Release Build,LayoutModule,TestPS74
+      - name: Verify package name and extract the bundled module
+        run: |
+          dotnet pack packaging/*/*.csproj -c Release -p:PackageVersion="$VERSION" -o nupkgs
+          unzip -q "nupkgs/Microsoft.PowerShell.EditorServices.Host.$VERSION.nupkg" -d "$RUNNER_TEMP/probe"
+      - name: Load the packaged host
+        shell: pwsh
+        run: |
+          Import-Module "$env:RUNNER_TEMP/probe/PowerShellEditorServices/PowerShellEditorServices.psd1"
+          Start-EditorServices -?
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: host
+          path: nupkgs/*.nupkg
+          if-no-files-found: error
+
+  publish:
+    needs: pack
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/immy/v')
+    runs-on: ubuntu-24.04
+    environment: immy-editor-feed
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: host
+          path: nupkgs
+      - run: immy/publish.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FEED_TOKEN: ${{ secrets.IMMY_FEED_TOKEN || github.token }}
