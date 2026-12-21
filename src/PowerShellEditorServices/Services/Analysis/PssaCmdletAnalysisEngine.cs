@@ -36,7 +36,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
 
             private string[] _rules;
 
-            private Func<RunspacePool, InitialSessionState, RunspacePool> _createCommandLookupPool = CreateCommandLookupPool;
+            private Func<RunspacePool, InitialSessionState, RunspacePool> _createCommandLookupPool;
 
             /// <summary>
             /// Create a builder for PssaCmdletAnalysisEngine construction.
@@ -110,10 +110,12 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
 
                 try
                 {
-                    RunspacePool commandLookupPool = _createCommandLookupPool(analysisPool, startupSessionState);
+                    RunspacePool commandLookupPool = _createCommandLookupPool is null
+                        ? CreateCommandLookupPool(analysisPool, startupSessionState, logger)
+                        : _createCommandLookupPool(analysisPool, startupSessionState);
                     if (commandLookupPool is null)
                     {
-                        logger.LogInformation("PSScriptAnalyzer does not take -CommandLookupPool; rules will look commands up in a default session state");
+                        logger.LogInformation("PSScriptAnalyzer command lookup pool unavailable; rules will look commands up in a default session state");
                     }
 
                     return commandLookupPool;
@@ -431,9 +433,9 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
         /// Create the pool PSScriptAnalyzer looks commands up in: up to 10 runspaces from the startup state, each
         /// with a default host. Returns null when the loaded PSScriptAnalyzer does not take -CommandLookupPool.
         /// </summary>
-        private static RunspacePool CreateCommandLookupPool(RunspacePool analysisPool, InitialSessionState startupSessionState)
+        private static RunspacePool CreateCommandLookupPool(RunspacePool analysisPool, InitialSessionState startupSessionState, ILogger logger)
         {
-            if (!PssaTakesCommandLookupPool(analysisPool))
+            if (!PssaTakesCommandLookupPool(analysisPool, logger))
             {
                 return null;
             }
@@ -454,13 +456,26 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
             return commandLookupPool;
         }
 
-        private static bool PssaTakesCommandLookupPool(RunspacePool analysisPool)
+        private static bool PssaTakesCommandLookupPool(RunspacePool analysisPool, ILogger logger)
         {
             using PowerShell pwsh = PowerShell.Create(RunspaceMode.NewRunspace);
             pwsh.RunspacePool = analysisPool;
             pwsh.AddCommand("Get-Command").AddParameter("Name", new[] { "Invoke-ScriptAnalyzer", "Invoke-Formatter" });
             Collection<CommandInfo> commands = pwsh.Invoke<CommandInfo>();
-            return commands.Count == 2 && commands.All(command => command.Parameters.ContainsKey(CommandLookupPoolParameter));
+            bool supported = commands.Count == 2 && commands.All(command => command.Parameters.ContainsKey(CommandLookupPoolParameter));
+            if (commands.Count < 2 || pwsh.HadErrors)
+            {
+                logger.LogWarning(
+                    "Get-Command for Invoke-ScriptAnalyzer and Invoke-Formatter found [{Commands}]. Errors: {Errors}",
+                    string.Join(", ", commands.Select(command => command.Name)),
+                    string.Join(Environment.NewLine, pwsh.Streams.Error));
+            }
+            else if (!supported)
+            {
+                logger.LogInformation("PSScriptAnalyzer does not take -CommandLookupPool");
+            }
+
+            return supported;
         }
 
         /// <summary>
