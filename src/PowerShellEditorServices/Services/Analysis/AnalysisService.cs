@@ -99,7 +99,8 @@ namespace Microsoft.PowerShell.EditorServices.Services
 
         // Files of the newest diagnostics run while it is still in its delay. A newer request cancels
         // that run, so it carries these files over. Guarded by _pendingDiagnosticsLock together with
-        // swapping and cancelling _diagnosticsCancellationTokenSource.
+        // swapping and cancelling _diagnosticsCancellationTokenSource, with which run owns each file
+        // (CorrectionTableEntry.Run) and with committing and publishing results.
         private readonly object _pendingDiagnosticsLock = new();
 
         private ScriptFile[] _pendingDiagnosticsFiles = Array.Empty<ScriptFile>();
@@ -159,11 +160,24 @@ namespace Microsoft.PowerShell.EditorServices.Services
             }
 
             EnsureEngineSettingsCurrent();
+            ScheduleDiagnostics(filesToAnalyze);
+        }
 
-            // If there's an existing task, we want to cancel it here;
-            CancellationTokenSource cancellationSource = new();
+        private void ScheduleDiagnostics(ScriptFile[] filesToAnalyze, bool onlyOpenFiles = false)
+        {
             lock (_pendingDiagnosticsLock)
             {
+                // Closing a file takes this lock after marking it closed, so a file seen open here is
+                // either analyzed on behalf of this run or cleared (and disowned) right after.
+                if (onlyOpenFiles)
+                {
+                    filesToAnalyze = filesToAnalyze.Where(file => file.IsOpen).ToArray();
+                    if (filesToAnalyze.Length == 0)
+                    {
+                        return;
+                    }
+                }
+
                 // A run still in its delay has not analyzed its files and is about to be cancelled,
                 // so this run takes them over. A run past its delay clears them and finishes on its own.
                 filesToAnalyze = _pendingDiagnosticsFiles
@@ -172,6 +186,29 @@ namespace Microsoft.PowerShell.EditorServices.Services
                     .ToArray();
                 _pendingDiagnosticsFiles = filesToAnalyze;
 
+                CancellationTokenSource cancellationSource = new();
+                if (filesToAnalyze.Length > 0)
+                {
+                    // Read under the lock: a newer request disposes this source as soon as it takes the lock.
+                    // The run itself is not cancellable, it returns once its token is cancelled.
+                    CancellationToken runToken = cancellationSource.Token;
+                    Task analysisTask = Task.Run(() => DelayThenInvokeDiagnosticsAsync(filesToAnalyze, runToken));
+
+                    // This run now owns these files: an older run that is still analyzing them must not
+                    // publish over it. Any next corrections request will wait for this diagnostics publication.
+                    foreach (ScriptFile file in filesToAnalyze)
+                    {
+                        CorrectionTableEntry fileCorrectionsEntry = _mostRecentCorrectionsByFile.GetOrAdd(
+                            file,
+                            CorrectionTableEntry.CreateForFile);
+
+                        fileCorrectionsEntry.Run = runToken;
+                        fileCorrectionsEntry.DiagnosticPublish = analysisTask;
+                    }
+                }
+
+                // Cancel last: ending the old run resumes the corrections requests that wait for it,
+                // and they must find the new run to wait for.
                 CancellationTokenSource oldTaskCancellation = Interlocked.Exchange(ref _diagnosticsCancellationTokenSource, cancellationSource);
                 if (oldTaskCancellation is not null)
                 {
@@ -185,23 +222,6 @@ namespace Microsoft.PowerShell.EditorServices.Services
                         _logger.LogError(e, "Exception occurred while cancelling analysis task");
                     }
                 }
-            }
-
-            if (filesToAnalyze.Length == 0)
-            {
-                return;
-            }
-
-            Task analysisTask = Task.Run(() => DelayThenInvokeDiagnosticsAsync(filesToAnalyze, cancellationSource.Token), cancellationSource.Token);
-
-            // Ensure that any next corrections request will wait for this diagnostics publication
-            foreach (ScriptFile file in filesToAnalyze)
-            {
-                CorrectionTableEntry fileCorrectionsEntry = _mostRecentCorrectionsByFile.GetOrAdd(
-                    file,
-                    CorrectionTableEntry.CreateForFile);
-
-                fileCorrectionsEntry.DiagnosticPublish = analysisTask;
             }
         }
 
@@ -257,8 +277,15 @@ namespace Microsoft.PowerShell.EditorServices.Services
                 return null;
             }
 
-            // Wait for diagnostics to be published for this file
-            await corrections.DiagnosticPublish.ConfigureAwait(false);
+            // Wait for diagnostics to be published for this file. A newer request may have taken the file
+            // over meanwhile, and the run that was awaited then drops its result: wait for the newer one too.
+            Task published;
+            do
+            {
+                published = corrections.DiagnosticPublish;
+                await published.ConfigureAwait(false);
+            }
+            while (published != corrections.DiagnosticPublish);
 
             return corrections.Corrections;
         }
@@ -268,7 +295,18 @@ namespace Microsoft.PowerShell.EditorServices.Services
         /// </summary>
         /// <param name="file">The file to clear markers in.</param>
         /// <returns>A task that ends when all markers in the file have been cleared.</returns>
-        public void ClearMarkers(ScriptFile file) => PublishScriptDiagnostics(file, new List<ScriptFileMarker>());
+        public void ClearMarkers(ScriptFile file)
+        {
+            lock (_pendingDiagnosticsLock)
+            {
+                // No run owns the file any more, so none publishes for it or takes it over.
+                _pendingDiagnosticsFiles = _pendingDiagnosticsFiles
+                    .Where(pending => !pending.DocumentUri.Equals(file.DocumentUri))
+                    .ToArray();
+                _mostRecentCorrectionsByFile.GetOrAdd(file, CorrectionTableEntry.CreateForFile).Run = default;
+                PublishScriptDiagnostics(file, new List<ScriptFileMarker>());
+            }
+        }
 
         /// <summary>
         /// Event subscription method to be run when PSES configuration has been updated.
@@ -310,9 +348,12 @@ namespace Microsoft.PowerShell.EditorServices.Services
             // Retrieve the current script analysis engine so we can recreate it after we've overridden it
             PssaCmdletAnalysisEngine currentAnalysisEngine = AnalysisEngine;
 
-            // Clear the open file markers and set the new engine factory
-            ClearOpenFileMarkers();
+            // Set the new engine factory
             _analysisEngineLazy = new Lazy<PssaCmdletAnalysisEngine>(() => RecreateAnalysisEngine(currentAnalysisEngine));
+
+            // The settings file may have changed on disk or in the configuration. The open files keep their
+            // problems until the new analysis replaces them: clearing them would leave nothing to show.
+            ScheduleDiagnostics(_workspaceService.GetOpenedFiles().ToArray(), onlyOpenFiles: true);
         }
 
         internal PssaCmdletAnalysisEngine InstantiateAnalysisEngine()
@@ -366,6 +407,9 @@ namespace Microsoft.PowerShell.EditorServices.Services
                 return oldAnalysisEngine.RecreateWithNewSettings(settingsFilePath);
             }
 
+            // Without this a deleted settings file would rebuild the engine on every request.
+            _pssaSettingsFilePath = null;
+
             _logger.LogInformation("PSScriptAnalyzer settings file not found. Falling back to default rules");
             return oldAnalysisEngine.RecreateWithRules(s_defaultRules);
         }
@@ -393,14 +437,6 @@ namespace Microsoft.PowerShell.EditorServices.Services
             return true;
         }
 
-        private void ClearOpenFileMarkers()
-        {
-            foreach (ScriptFile file in _workspaceService.GetOpenedFiles())
-            {
-                ClearMarkers(file);
-            }
-        }
-
         internal async Task DelayThenInvokeDiagnosticsAsync(ScriptFile[] filesToAnalyze, CancellationToken cancellationToken)
         {
             if (cancellationToken.IsCancellationRequested)
@@ -410,7 +446,7 @@ namespace Microsoft.PowerShell.EditorServices.Services
 
             try
             {
-                await Task.Delay(_analysisDelayMillis, cancellationToken).ConfigureAwait(false);
+                await DelayAsync(cancellationToken).ConfigureAwait(false);
             }
             catch (TaskCanceledException)
             {
@@ -443,10 +479,22 @@ namespace Microsoft.PowerShell.EditorServices.Services
                     return;
                 }
 
+                // A file that was closed, or requested again by a newer run, is no longer this run's to analyze.
+                string contents;
+                lock (_pendingDiagnosticsLock)
+                {
+                    if (!IsOwnedBy(scriptFile, cancellationToken))
+                    {
+                        continue;
+                    }
+
+                    contents = scriptFile.Contents;
+                }
+
                 ScriptFileMarker[] semanticMarkers;
                 try
                 {
-                    semanticMarkers = await AnalysisEngine.AnalyzeScriptAsync(scriptFile.Contents).ConfigureAwait(false);
+                    semanticMarkers = await AnalyzeScriptAsync(contents).ConfigureAwait(false);
                 }
                 catch (Exception e) when (_disposeStarted)
                 {
@@ -460,14 +508,28 @@ namespace Microsoft.PowerShell.EditorServices.Services
                     return;
                 }
 
-                // Clear existing PSScriptAnalyzer markers (but keep parser errors where the source is "PowerShell")
-                // so that they are not duplicated when re-opening files.
-                scriptFile.DiagnosticMarkers.RemoveAll(m => m.Source == "PSScriptAnalyzer");
-                scriptFile.DiagnosticMarkers.AddRange(semanticMarkers);
+                // Committing and publishing happen under the lock that hands out ownership, so a result
+                // that was overtaken while it was computed is dropped instead of published last.
+                lock (_pendingDiagnosticsLock)
+                {
+                    if (!IsOwnedBy(scriptFile, cancellationToken))
+                    {
+                        continue;
+                    }
 
-                PublishScriptDiagnostics(scriptFile);
+                    // Clear existing PSScriptAnalyzer markers (but keep parser errors where the source is "PowerShell")
+                    // so that they are not duplicated when re-opening files.
+                    scriptFile.DiagnosticMarkers.RemoveAll(m => m.Source == "PSScriptAnalyzer");
+                    scriptFile.DiagnosticMarkers.AddRange(semanticMarkers);
+
+                    PublishScriptDiagnostics(scriptFile);
+                }
             }
         }
+
+        // Call under _pendingDiagnosticsLock. A file no request ever named is nobody's, so any run may have it.
+        private bool IsOwnedBy(ScriptFile scriptFile, CancellationToken run) =>
+            !_mostRecentCorrectionsByFile.TryGetValue(scriptFile, out CorrectionTableEntry entry) || entry.Run == run;
 
         private void PublishScriptDiagnostics(ScriptFile scriptFile) => PublishScriptDiagnostics(scriptFile, scriptFile.DiagnosticMarkers);
 
@@ -499,12 +561,19 @@ namespace Microsoft.PowerShell.EditorServices.Services
                 diagnostics[i] = diagnostic;
             }
 
-            _languageServer?.TextDocument.PublishDiagnostics(new PublishDiagnosticsParams
+            PublishDiagnostics(new PublishDiagnosticsParams
             {
                 Uri = scriptFile.DocumentUri,
                 Diagnostics = new Container<Diagnostic>(diagnostics)
             });
         }
+
+        // Tests replace these three to control when a run leaves its delay and ends, and to see what the client receives.
+        internal virtual Task DelayAsync(CancellationToken cancellationToken) => Task.Delay(_analysisDelayMillis, cancellationToken);
+
+        internal virtual Task<ScriptFileMarker[]> AnalyzeScriptAsync(string contents) => AnalysisEngine.AnalyzeScriptAsync(contents);
+
+        internal virtual void PublishDiagnostics(PublishDiagnosticsParams diagnostics) => _languageServer?.TextDocument.PublishDiagnostics(diagnostics);
 
         private static Diagnostic GetDiagnosticFromMarker(ScriptFileMarker scriptFileMarker)
         {
@@ -572,16 +641,13 @@ namespace Microsoft.PowerShell.EditorServices.Services
                     }
 
                     // Cancel first: disposing the source does not cancel a pending delayed analysis.
-                    try
+                    // Requests swap and dispose the source under this lock too.
+                    lock (_pendingDiagnosticsLock)
                     {
                         _diagnosticsCancellationTokenSource?.Cancel();
+                        _diagnosticsCancellationTokenSource?.Dispose();
+                        _diagnosticsCancellationTokenSource = null;
                     }
-                    catch (ObjectDisposedException)
-                    {
-                        // StartScriptDiagnostics replaced and disposed it meanwhile.
-                    }
-
-                    _diagnosticsCancellationTokenSource?.Dispose();
 
                     foreach (PssaCmdletAnalysisEngine builtEngine in builtEngines)
                     {
@@ -619,6 +685,9 @@ namespace Microsoft.PowerShell.EditorServices.Services
             public ConcurrentDictionary<string, IEnumerable<MarkerCorrection>> Corrections { get; }
 
             public Task DiagnosticPublish { get; set; }
+
+            // The newest run asked to analyze the file; default once the file is closed.
+            public CancellationToken Run { get; set; }
         }
     }
 }
