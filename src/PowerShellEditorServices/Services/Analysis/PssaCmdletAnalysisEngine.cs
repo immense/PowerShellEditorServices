@@ -23,6 +23,8 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
     /// </summary>
     internal class PssaCmdletAnalysisEngine : IDisposable
     {
+        private const string CommandLookupPoolParameter = "CommandLookupPool";
+
         /// <summary>
         /// Builder for the PssaCmdletAnalysisEngine allowing settings configuration.
         /// </summary>
@@ -318,7 +320,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
         {
             if (_commandLookupPool is not null)
             {
-                command.AddParameter("CommandLookupPool", _commandLookupPool);
+                command.AddParameter(CommandLookupPoolParameter, _commandLookupPool);
             }
         }
 
@@ -458,7 +460,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.Analysis
             pwsh.RunspacePool = analysisPool;
             pwsh.AddCommand("Get-Command").AddParameter("Name", new[] { "Invoke-ScriptAnalyzer", "Invoke-Formatter" });
             Collection<CommandInfo> commands = pwsh.Invoke<CommandInfo>();
-            return commands.Count == 2 && commands.All(command => command.Parameters.ContainsKey("CommandLookupPool"));
+            return commands.Count == 2 && commands.All(command => command.Parameters.ContainsKey(CommandLookupPoolParameter));
         }
 
         /// <summary>
