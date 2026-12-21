@@ -550,7 +550,7 @@
       "Microsoft.PowerShell.EditorServices.Test.Shared": {
         "type": "Project",
         "dependencies": {
-          "Microsoft.PowerShell.EditorServices": "[3.17.0, )"
+          "Microsoft.PowerShell.EditorServices": "[3.18.1, )"
         }
       }
     },
@@ -1685,7 +1685,7 @@
       "Microsoft.PowerShell.EditorServices.Test.Shared": {
         "type": "Project",
         "dependencies": {
-          "Microsoft.PowerShell.EditorServices": "[3.17.0, )"
+          "Microsoft.PowerShell.EditorServices": "[3.18.1, )"
         }
       }
     },
@@ -2808,7 +2808,7 @@
       "Microsoft.PowerShell.EditorServices.Test.Shared": {
         "type": "Project",
         "dependencies": {
-          "Microsoft.PowerShell.EditorServices": "[3.17.0, )"
+          "Microsoft.PowerShell.EditorServices": "[3.18.1, )"
         }
       }
     },
@@ -3930,7 +3930,7 @@
       "Microsoft.PowerShell.EditorServices.Test.Shared": {
         "type": "Project",
         "dependencies": {
-          "Microsoft.PowerShell.EditorServices": "[3.17.0, )"
+          "Microsoft.PowerShell.EditorServices": "[3.18.1, )"
         }
       }
     }
