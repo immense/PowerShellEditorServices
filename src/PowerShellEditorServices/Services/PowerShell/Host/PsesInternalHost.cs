@@ -892,13 +892,13 @@ if (Get-Module -Name PSReadLine) {
 
             try
             {
-                if (_psFrameStack.Count == 1)
-                {
-                    RunTopLevelExecutionLoop();
-                }
-                else if (frame.IsDebug)
+                if (frame.IsDebug)
                 {
                     RunDebugExecutionLoop();
+                }
+                else if (_psFrameStack.Count == 1)
+                {
+                    RunTopLevelExecutionLoop();
                 }
                 else
                 {
