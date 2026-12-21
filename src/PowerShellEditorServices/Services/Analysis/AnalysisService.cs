@@ -107,8 +107,8 @@ namespace Microsoft.PowerShell.EditorServices.Services
 
         private readonly object _builtEnginesLock = new();
 
-        // Guarded by _builtEnginesLock. An engine built after this is set is disposed at once.
-        private bool _disposeStarted;
+        // Set under _builtEnginesLock and read without the lock by in-flight diagnostics.
+        private volatile bool _disposeStarted;
 
         private string _pssaSettingsFilePath;
 
@@ -408,7 +408,27 @@ namespace Microsoft.PowerShell.EditorServices.Services
 
             foreach (ScriptFile scriptFile in filesToAnalyze)
             {
-                ScriptFileMarker[] semanticMarkers = await AnalysisEngine.AnalyzeScriptAsync(scriptFile.Contents).ConfigureAwait(false);
+                if (_disposeStarted)
+                {
+                    return;
+                }
+
+                ScriptFileMarker[] semanticMarkers;
+                try
+                {
+                    semanticMarkers = await AnalysisEngine.AnalyzeScriptAsync(scriptFile.Contents).ConfigureAwait(false);
+                }
+                catch (Exception e) when (_disposeStarted)
+                {
+                    // Shutdown can close the runspace pool while PowerShell is invoking the analyzer.
+                    _logger.LogDebug(e, "Analysis stopped during disposal");
+                    return;
+                }
+
+                if (_disposeStarted)
+                {
+                    return;
+                }
 
                 // Clear existing PSScriptAnalyzer markers (but keep parser errors where the source is "PowerShell")
                 // so that they are not duplicated when re-opening files.

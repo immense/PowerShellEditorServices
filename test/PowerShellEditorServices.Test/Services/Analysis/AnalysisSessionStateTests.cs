@@ -178,6 +178,50 @@ namespace PowerShellEditorServices.Test.Services.Analysis
             Assert.Equal(RunspacePoolState.Closed, lookupPool.RunspacePoolStateInfo.State);
         }
 
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task OnlyDisposalStopsDiagnosticsAfterTheDelay(bool dispose)
+        {
+            using AnalysisService service = CreateAnalysisService(InitialSessionState.CreateDefault2());
+            using CancellationTokenSource source = new();
+            ScriptFile file = ScriptFile.Create(new Uri("file:///running.ps1"), ScriptWithUnapprovedVerb, new Version("7.0"));
+            bool started = false;
+            service.CommandLookupPoolFactory = (_, _) =>
+            {
+                // The delay has elapsed. Disposal closes the new engine before Invoke,
+                // while cancellation alone allows Invoke to return real diagnostics.
+                started = true;
+                if (dispose)
+                {
+                    service.Dispose();
+                }
+                else
+                {
+                    source.Cancel();
+                }
+
+                return null;
+            };
+
+            await service.DelayThenInvokeDiagnosticsAsync(new[] { file }, source.Token);
+
+            Assert.True(started);
+            if (dispose)
+            {
+                Assert.Empty(file.DiagnosticMarkers);
+            }
+            else
+            {
+                Assert.Contains(file.DiagnosticMarkers, marker => marker.Source == "PSScriptAnalyzer");
+            }
+
+            // Even an empty publication creates a corrections entry.
+            var corrections = (System.Collections.IDictionary)typeof(AnalysisService).GetField(
+                "_mostRecentCorrectionsByFile", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(service);
+            Assert.Equal(!dispose, corrections.Contains(file));
+        }
+
         [Fact]
         public async Task DisposeCancelsPendingDiagnosticsBeforeClosingTheLookupPool()
         {
